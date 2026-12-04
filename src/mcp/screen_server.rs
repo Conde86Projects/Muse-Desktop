@@ -1,0 +1,1094 @@
+//! Servidor MCP de Computer Use (tela + mouse/teclado) sobre JSON-RPC 2.0 por stdio.
+
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::{DynamicImage, RgbaImage};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use thiserror::Error;
+
+pub const MCP_SERVER_NAME: &str = "muse-cowork-screen";
+pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const MAX_SCREENSHOT_WIDTH: u32 = 1280;
+pub const JPEG_QUALITY: u8 = 80;
+pub const MAX_TYPE_TEXT_CHARS: usize = 10_000;
+
+/// Nivel de seguranca do servidor MCP de Computer Use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SafetyLevel {
+    Off,
+    #[default]
+    ObserveOnly,
+    ObserveAndAct,
+}
+
+impl SafetyLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SafetyLevel::Off => "off",
+            SafetyLevel::ObserveOnly => "observe",
+            SafetyLevel::ObserveAndAct => "act",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(SafetyLevel::Off),
+            "observe" => Some(SafetyLevel::ObserveOnly),
+            "act" => Some(SafetyLevel::ObserveAndAct),
+            _ => None,
+        }
+    }
+
+    pub fn label_pt(self) -> &'static str {
+        match self {
+            SafetyLevel::Off => "Off",
+            SafetyLevel::ObserveOnly => "Observar",
+            SafetyLevel::ObserveAndAct => "Observar e agir",
+        }
+    }
+}
+
+/// Erro da camada de captura/input de plataforma.
+#[derive(Debug, Error)]
+pub enum ScreenError {
+    #[error("plataforma nao suportada para Computer Use: {0}")]
+    PlatformUnsupported(String),
+    #[error("falha na captura de tela: {0}")]
+    CaptureFailed(String),
+    #[error("falha no driver de input: {0}")]
+    InputFailed(String),
+    #[error("parametro invalido: {0}")]
+    InvalidInput(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureTarget {
+    Screen,
+    ActiveWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModifierKey {
+    Ctrl,
+    Shift,
+    Alt,
+    Meta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyToken {
+    Enter,
+    Escape,
+    Tab,
+    Backspace,
+    Delete,
+    Space,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Function(u8),
+    Char(char),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyCombo {
+    pub modifiers: Vec<ModifierKey>,
+    pub key: KeyToken,
+}
+
+/// Faz o parse de combinacoes de teclas como `Enter`, `ctrl+c`, `ctrl+shift+t`, `alt+f4`.
+pub fn parse_key_combo(raw: &str) -> Result<KeyCombo, ScreenError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ScreenError::InvalidInput("tecla vazia".to_string()));
+    }
+
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(ScreenError::InvalidInput(format!(
+            "combinacao de teclas invalida: '{raw}'"
+        )));
+    }
+
+    let mut modifiers = Vec::new();
+    let mut main_key: Option<KeyToken> = None;
+
+    for (idx, part) in parts.iter().enumerate() {
+        let lower = part.to_ascii_lowercase();
+        let is_last = idx + 1 == parts.len();
+        if !is_last {
+            let m = match lower.as_str() {
+                "ctrl" | "control" => ModifierKey::Ctrl,
+                "shift" => ModifierKey::Shift,
+                "alt" | "option" => ModifierKey::Alt,
+                "meta" | "win" | "super" | "cmd" | "command" => ModifierKey::Meta,
+                _ => {
+                    return Err(ScreenError::InvalidInput(format!(
+                        "modificador desconhecido: '{part}'"
+                    )));
+                }
+            };
+            if !modifiers.contains(&m) {
+                modifiers.push(m);
+            }
+        } else {
+            main_key = Some(parse_single_key(part)?);
+        }
+    }
+
+    Ok(KeyCombo {
+        modifiers,
+        key: main_key.ok_or_else(|| ScreenError::InvalidInput("tecla principal ausente".to_string()))?,
+    })
+}
+
+fn parse_single_key(part: &str) -> Result<KeyToken, ScreenError> {
+    let lower = part.to_ascii_lowercase();
+    match lower.as_str() {
+        "enter" | "return" => Ok(KeyToken::Enter),
+        "escape" | "esc" => Ok(KeyToken::Escape),
+        "tab" => Ok(KeyToken::Tab),
+        "backspace" => Ok(KeyToken::Backspace),
+        "delete" | "del" => Ok(KeyToken::Delete),
+        "space" | "spacebar" => Ok(KeyToken::Space),
+        "up" | "arrowup" => Ok(KeyToken::Up),
+        "down" | "arrowdown" => Ok(KeyToken::Down),
+        "left" | "arrowleft" => Ok(KeyToken::Left),
+        "right" | "arrowright" => Ok(KeyToken::Right),
+        "home" => Ok(KeyToken::Home),
+        "end" => Ok(KeyToken::End),
+        "pageup" | "pgup" => Ok(KeyToken::PageUp),
+        "pagedown" | "pgdn" => Ok(KeyToken::PageDown),
+        _ => {
+            if let Some(num_str) = lower.strip_prefix('f') {
+                if let Ok(n) = num_str.parse::<u8>() {
+                    if (1..=12).contains(&n) {
+                        return Ok(KeyToken::Function(n));
+                    }
+                }
+            }
+            let mut chars = part.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                Ok(KeyToken::Char(ch.to_ascii_lowercase()))
+            } else {
+                Err(ScreenError::InvalidInput(format!(
+                    "tecla desconhecida: '{part}'"
+                )))
+            }
+        }
+    }
+}
+
+/// Resultado de redimensionamento mantendo proporcao (nunca amplia).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScaledImageInfo {
+    pub width: u32,
+    pub height: u32,
+    pub original_width: u32,
+    pub original_height: u32,
+    pub scale: f64,
+}
+
+/// Redimensiona imagem RGBA para largura maxima `max_width` mantendo proporcao (nunca amplia).
+pub fn resize_for_screenshot(img: RgbaImage, max_width: u32) -> (DynamicImage, ScaledImageInfo) {
+    let orig_w = img.width().max(1);
+    let orig_h = img.height().max(1);
+    let dyn_img = DynamicImage::ImageRgba8(img);
+
+    if orig_w <= max_width {
+        return (
+            dyn_img,
+            ScaledImageInfo {
+                width: orig_w,
+                height: orig_h,
+                original_width: orig_w,
+                original_height: orig_h,
+                scale: 1.0,
+            },
+        );
+    }
+
+    let scale = f64::from(max_width) / f64::from(orig_w);
+    let new_w = max_width;
+    let new_h = ((f64::from(orig_h) * scale).round() as u32).max(1);
+    let resized = dyn_img.resize_exact(new_w, new_h, FilterType::Triangle);
+
+    (
+        resized,
+        ScaledImageInfo {
+            width: new_w,
+            height: new_h,
+            original_width: orig_w,
+            original_height: orig_h,
+            scale,
+        },
+    )
+}
+
+/// Converte coordenadas do espaco da ultima screenshot para pixels reais da tela.
+pub fn map_click_coordinates(
+    x: i32,
+    y: i32,
+    last_shot: Option<ScaledImageInfo>,
+) -> Result<(i32, i32), ScreenError> {
+    if x < 0 || y < 0 {
+        return Err(ScreenError::InvalidInput(format!(
+            "coordenadas negativas nao permitidas: ({x}, {y})"
+        )));
+    }
+
+    let Some(shot) = last_shot else {
+        return Ok((x, y));
+    };
+
+    if x as u32 >= shot.width || y as u32 >= shot.height {
+        return Err(ScreenError::InvalidInput(format!(
+            "coordenadas ({x}, {y}) fora dos limites da screenshot ({}x{})",
+            shot.width, shot.height
+        )));
+    }
+
+    let inv_scale = if shot.scale > 0.0 {
+        1.0 / shot.scale
+    } else {
+        1.0
+    };
+    let rx = ((f64::from(x) * inv_scale).round() as i32).clamp(0, shot.original_width.saturating_sub(1) as i32);
+    let ry = ((f64::from(y) * inv_scale).round() as i32).clamp(0, shot.original_height.saturating_sub(1) as i32);
+    Ok((rx, ry))
+}
+
+/// Trait de captura de tela para permitir testes sem display.
+pub trait ScreenCapture: Send {
+    fn capture(&mut self, target: CaptureTarget) -> Result<RgbaImage, ScreenError>;
+}
+
+/// Trait de driver de mouse/teclado para permitir testes sem display.
+pub trait InputDriver: Send {
+    fn mouse_click(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), ScreenError>;
+    fn type_text(&mut self, text: &str) -> Result<(), ScreenError>;
+    fn key_press(&mut self, combo: &KeyCombo) -> Result<(), ScreenError>;
+}
+
+/// Implementacao real usando `xcap`.
+pub struct XcapCapture;
+
+impl ScreenCapture for XcapCapture {
+    fn capture(&mut self, target: CaptureTarget) -> Result<RgbaImage, ScreenError> {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return Err(ScreenError::PlatformUnsupported(
+                "nenhum servidor grafico detectado (DISPLAY/WAYLAND_DISPLAY ausentes)".to_string(),
+            ));
+        }
+
+        match target {
+            CaptureTarget::Screen => {
+                let monitors = xcap::Monitor::all().map_err(map_xcap_error)?;
+                let monitor = monitors
+                    .iter()
+                    .find(|m| m.is_primary())
+                    .or_else(|| monitors.first())
+                    .ok_or_else(|| {
+                        ScreenError::PlatformUnsupported("nenhum monitor encontrado".to_string())
+                    })?;
+                monitor.capture_image().map_err(map_xcap_error)
+            }
+            CaptureTarget::ActiveWindow => {
+                let windows = xcap::Window::all().map_err(map_xcap_error)?;
+                let active = windows
+                    .iter()
+                    .find(|w| !w.is_minimized() && w.width() > 0 && w.height() > 0)
+                    .ok_or_else(|| {
+                        ScreenError::CaptureFailed("nenhuma janela ativa encontrada".to_string())
+                    })?;
+                active.capture_image().map_err(map_xcap_error)
+            }
+        }
+    }
+}
+
+fn map_xcap_error(err: xcap::XCapError) -> ScreenError {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("wayland") || lower.contains("display") || lower.contains("portal") {
+        ScreenError::PlatformUnsupported(msg)
+    } else {
+        ScreenError::CaptureFailed(msg)
+    }
+}
+
+/// Implementacao real usando `enigo`.
+pub struct EnigoInputDriver;
+
+impl EnigoInputDriver {
+    fn open() -> Result<enigo::Enigo, ScreenError> {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("DISPLAY").is_none() {
+            return Err(ScreenError::PlatformUnsupported(
+                "input requer X11/XWayland (DISPLAY ausente)".to_string(),
+            ));
+        }
+        enigo::Enigo::new(&enigo::Settings::default())
+            .map_err(|e| ScreenError::PlatformUnsupported(format!("enigo init falhou: {e}")))
+    }
+}
+
+impl InputDriver for EnigoInputDriver {
+    fn mouse_click(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), ScreenError> {
+        use enigo::{Button, Coordinate, Direction, Mouse};
+        let mut enigo = Self::open()?;
+        enigo
+            .move_mouse(x, y, Coordinate::Abs)
+            .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+        let btn = match button {
+            MouseButton::Left => Button::Left,
+            MouseButton::Right => Button::Right,
+            MouseButton::Middle => Button::Middle,
+        };
+        enigo
+            .button(btn, Direction::Click)
+            .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+        Ok(())
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), ScreenError> {
+        use enigo::Keyboard;
+        let mut enigo = Self::open()?;
+        enigo
+            .text(text)
+            .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+        Ok(())
+    }
+
+    fn key_press(&mut self, combo: &KeyCombo) -> Result<(), ScreenError> {
+        use enigo::{Direction, Key, Keyboard};
+        let mut enigo = Self::open()?;
+
+        let mod_keys: Vec<Key> = combo
+            .modifiers
+            .iter()
+            .map(|m| match m {
+                ModifierKey::Ctrl => Key::Control,
+                ModifierKey::Shift => Key::Shift,
+                ModifierKey::Alt => Key::Alt,
+                ModifierKey::Meta => Key::Meta,
+            })
+            .collect();
+
+        let main_key = match combo.key {
+            KeyToken::Enter => Key::Return,
+            KeyToken::Escape => Key::Escape,
+            KeyToken::Tab => Key::Tab,
+            KeyToken::Backspace => Key::Backspace,
+            KeyToken::Delete => Key::Delete,
+            KeyToken::Space => Key::Space,
+            KeyToken::Up => Key::UpArrow,
+            KeyToken::Down => Key::DownArrow,
+            KeyToken::Left => Key::LeftArrow,
+            KeyToken::Right => Key::RightArrow,
+            KeyToken::Home => Key::Home,
+            KeyToken::End => Key::End,
+            KeyToken::PageUp => Key::PageUp,
+            KeyToken::PageDown => Key::PageDown,
+            KeyToken::Function(1) => Key::F1,
+            KeyToken::Function(2) => Key::F2,
+            KeyToken::Function(3) => Key::F3,
+            KeyToken::Function(4) => Key::F4,
+            KeyToken::Function(5) => Key::F5,
+            KeyToken::Function(6) => Key::F6,
+            KeyToken::Function(7) => Key::F7,
+            KeyToken::Function(8) => Key::F8,
+            KeyToken::Function(9) => Key::F9,
+            KeyToken::Function(10) => Key::F10,
+            KeyToken::Function(11) => Key::F11,
+            KeyToken::Function(_) => Key::F12,
+            KeyToken::Char(c) => Key::Unicode(c),
+        };
+
+        for k in &mod_keys {
+            enigo
+                .key(*k, Direction::Press)
+                .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+        }
+        let click_res = enigo
+            .key(main_key, Direction::Click)
+            .map_err(|e| ScreenError::InputFailed(e.to_string()));
+        for k in mod_keys.iter().rev() {
+            let _ = enigo.key(*k, Direction::Release);
+        }
+        click_res
+    }
+}
+
+/// Configuracao de inicializacao do servidor MCP.
+#[derive(Debug, Clone)]
+pub struct ScreenServerConfig {
+    pub initial_level: SafetyLevel,
+    pub level_file: Option<PathBuf>,
+}
+
+/// Servidor MCP de Computer Use testavel com doubles de captura/input.
+pub struct ScreenMcpServer<C: ScreenCapture, I: InputDriver> {
+    config: ScreenServerConfig,
+    capture: C,
+    input: I,
+    last_shot: Option<ScaledImageInfo>,
+}
+
+impl ScreenMcpServer<XcapCapture, EnigoInputDriver> {
+    pub fn new_system(config: ScreenServerConfig) -> Self {
+        Self::new(config, XcapCapture, EnigoInputDriver)
+    }
+}
+
+impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
+    pub fn new(config: ScreenServerConfig, capture: C, input: I) -> Self {
+        Self {
+            config,
+            capture,
+            input,
+            last_shot: None,
+        }
+    }
+
+    /// Resolve o nivel atual: se `--level-file` esta configurado, ele vence `--level`
+    /// e sempre opera em fail-closed (`Off` se ilegivel ou invalido).
+    pub fn current_safety_level(&self) -> SafetyLevel {
+        if let Some(path) = &self.config.level_file {
+            read_level_file_fail_closed(path)
+        } else {
+            self.config.initial_level
+        }
+    }
+
+    /// Processa um frame JSON-RPC 2.0 e retorna a resposta (ou `None` para notificacoes).
+    pub fn handle_frame(&mut self, frame: Value) -> Option<Value> {
+        let method = frame.get("method").and_then(Value::as_str)?;
+        // Notificacoes nao recebem resposta
+        let id = frame.get("id").cloned()?;
+
+        match method {
+            "initialize" => {
+                let requested = frame
+                    .get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+                let version = if requested == DEFAULT_PROTOCOL_VERSION || requested == "2024-10-07"
+                {
+                    requested
+                } else {
+                    DEFAULT_PROTOCOL_VERSION
+                };
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": version,
+                        "capabilities": {
+                            "tools": {}
+                        },
+                        "serverInfo": {
+                            "name": MCP_SERVER_NAME,
+                            "version": MCP_SERVER_VERSION
+                        }
+                    }
+                }))
+            }
+            "ping" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            })),
+            "tools/list" => {
+                let level = self.current_safety_level();
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": tool_definitions(level)
+                    }
+                }))
+            }
+            "tools/call" => {
+                let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                let result = self.handle_tool_call(&params);
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result
+                }))
+            }
+            _ => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("method not found: {method}")
+                }
+            })),
+        }
+    }
+
+    fn handle_tool_call(&mut self, params: &Value) -> Value {
+        let level = self.current_safety_level();
+        if level == SafetyLevel::Off {
+            return tool_error("Computer Use desligado");
+        }
+
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        match name {
+            "take_screenshot" => self.call_take_screenshot(&args),
+            "mouse_click" | "type_text" | "key_press" => {
+                if level != SafetyLevel::ObserveAndAct {
+                    return tool_error(
+                        "acao de input bloqueada no nivel 'observe' (requer 'act')",
+                    );
+                }
+                match name {
+                    "mouse_click" => self.call_mouse_click(&args),
+                    "type_text" => self.call_type_text(&args),
+                    "key_press" => self.call_key_press(&args),
+                    _ => unreachable!(),
+                }
+            }
+            _ => tool_error(&format!("ferramenta desconhecida: '{name}'")),
+        }
+    }
+
+    fn call_take_screenshot(&mut self, args: &Value) -> Value {
+        let target_str = args
+            .get("target")
+            .and_then(Value::as_str)
+            .unwrap_or("screen");
+        let target = match target_str {
+            "screen" => CaptureTarget::Screen,
+            "active_window" => CaptureTarget::ActiveWindow,
+            other => {
+                return tool_error(&format!(
+                    "target invalido '{other}' (use 'screen' ou 'active_window')"
+                ));
+            }
+        };
+
+        let raw_img = match self.capture.capture(target) {
+            Ok(img) => img,
+            Err(e) => return tool_error(&e.to_string()),
+        };
+
+        let (resized, info) = resize_for_screenshot(raw_img, MAX_SCREENSHOT_WIDTH);
+        let rgb = resized.to_rgb8();
+        let mut jpeg_bytes = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, JPEG_QUALITY);
+        if let Err(e) = encoder.encode_image(&rgb) {
+            return tool_error(&format!("falha ao codificar JPEG: {e}"));
+        }
+
+        self.last_shot = Some(info);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
+        let meta = format!(
+            "{}x{} original={}x{} scale={:.6}",
+            info.width, info.height, info.original_width, info.original_height, info.scale
+        );
+
+        json!({
+            "content": [
+                {
+                    "type": "image",
+                    "data": b64,
+                    "mimeType": "image/jpeg"
+                },
+                {
+                    "type": "text",
+                    "text": meta
+                }
+            ],
+            "isError": false
+        })
+    }
+
+    fn call_mouse_click(&mut self, args: &Value) -> Value {
+        let Some(x) = args.get("x").and_then(Value::as_i64) else {
+            return tool_error("parametro obrigatorio 'x' (inteiro) ausente");
+        };
+        let Some(y) = args.get("y").and_then(Value::as_i64) else {
+            return tool_error("parametro obrigatorio 'y' (inteiro) ausente");
+        };
+        let button_str = args
+            .get("button")
+            .and_then(Value::as_str)
+            .unwrap_or("left");
+        let button = match button_str {
+            "left" => MouseButton::Left,
+            "right" => MouseButton::Right,
+            "middle" => MouseButton::Middle,
+            other => {
+                return tool_error(&format!(
+                    "button invalido '{other}' (use 'left', 'right' ou 'middle')"
+                ));
+            }
+        };
+
+        let (rx, ry) = match map_click_coordinates(x as i32, y as i32, self.last_shot) {
+            Ok(coords) => coords,
+            Err(e) => return tool_error(&e.to_string()),
+        };
+
+        if let Err(e) = self.input.mouse_click(rx, ry, button) {
+            return tool_error(&e.to_string());
+        }
+
+        json!({
+            "content": [{"type": "text", "text": format!("clique {button_str} em ({rx}, {ry})")}],
+            "isError": false
+        })
+    }
+
+    fn call_type_text(&mut self, args: &Value) -> Value {
+        let Some(text) = args.get("text").and_then(Value::as_str) else {
+            return tool_error("parametro obrigatorio 'text' (string) ausente");
+        };
+        if text.chars().count() > MAX_TYPE_TEXT_CHARS {
+            return tool_error(&format!(
+                "texto excede limite de {MAX_TYPE_TEXT_CHARS} caracteres"
+            ));
+        }
+        if let Err(e) = self.input.type_text(text) {
+            return tool_error(&e.to_string());
+        }
+        json!({
+            "content": [{"type": "text", "text": format!("digitado {} caracteres", text.chars().count())}],
+            "isError": false
+        })
+    }
+
+    fn call_key_press(&mut self, args: &Value) -> Value {
+        let Some(key_str) = args.get("key").and_then(Value::as_str) else {
+            return tool_error("parametro obrigatorio 'key' (string) ausente");
+        };
+        let combo = match parse_key_combo(key_str) {
+            Ok(c) => c,
+            Err(e) => return tool_error(&e.to_string()),
+        };
+        if let Err(e) = self.input.key_press(&combo) {
+            return tool_error(&e.to_string());
+        }
+        json!({
+            "content": [{"type": "text", "text": format!("tecla enviada: {key_str}")}],
+            "isError": false
+        })
+    }
+
+    /// Loop principal stdio: le uma linha JSON-RPC por vez, escreve apenas frames no stdout.
+    pub fn run_stdio(&mut self) -> io::Result<()> {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+
+        for line in stdin.lock().lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("[muse-cowork-screen] erro lendo stdin: {e}");
+                    break;
+                }
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let frame: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err_frame = json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {"code": -32700, "message": format!("parse error: {e}")}
+                    });
+                    writeln!(out, "{err_frame}")?;
+                    out.flush()?;
+                    continue;
+                }
+            };
+            if let Some(reply) = self.handle_frame(frame) {
+                writeln!(out, "{reply}")?;
+                out.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn read_level_file_fail_closed(path: &Path) -> SafetyLevel {
+    match std::fs::read_to_string(path) {
+        Ok(content) => SafetyLevel::parse_strict(&content).unwrap_or(SafetyLevel::Off),
+        Err(_) => SafetyLevel::Off,
+    }
+}
+
+fn tool_error(msg: &str) -> Value {
+    json!({
+        "content": [{"type": "text", "text": msg}],
+        "isError": true
+    })
+}
+
+fn tool_definitions(level: SafetyLevel) -> Vec<Value> {
+    if level == SafetyLevel::Off {
+        return Vec::new();
+    }
+
+    let mut tools = vec![json!({
+        "name": "take_screenshot",
+        "description": "Captura a tela principal ou janela ativa, redimensionada para no maximo 1280px de largura em JPEG.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "enum": ["screen", "active_window"],
+                    "default": "screen"
+                }
+            },
+            "additionalProperties": false
+        }
+    })];
+
+    if level == SafetyLevel::ObserveAndAct {
+        tools.push(json!({
+            "name": "mouse_click",
+            "description": "Move o cursor e clica usando coordenadas no espaco da ultima screenshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer", "minimum": 0},
+                    "y": {"type": "integer", "minimum": 0},
+                    "button": {
+                        "type": "string",
+                        "enum": ["left", "right", "middle"],
+                        "default": "left"
+                    }
+                },
+                "required": ["x", "y"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "type_text",
+            "description": "Digita texto no foco atual (maximo 10000 caracteres).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "maxLength": MAX_TYPE_TEXT_CHARS}
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "key_press",
+            "description": "Pressiona tecla ou combinacao (ex.: Enter, Escape, ctrl+c, ctrl+shift+t, alt+f4).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "minLength": 1}
+                },
+                "required": ["key"],
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeCapture {
+        width: u32,
+        height: u32,
+    }
+
+    impl ScreenCapture for FakeCapture {
+        fn capture(&mut self, _target: CaptureTarget) -> Result<RgbaImage, ScreenError> {
+            Ok(RgbaImage::from_pixel(
+                self.width,
+                self.height,
+                image::Rgba([20, 40, 60, 255]),
+            ))
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeInput {
+        clicks: Vec<(i32, i32, MouseButton)>,
+        typed: Vec<String>,
+        keys: Vec<KeyCombo>,
+    }
+
+    impl InputDriver for FakeInput {
+        fn mouse_click(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), ScreenError> {
+            self.clicks.push((x, y, button));
+            Ok(())
+        }
+        fn type_text(&mut self, text: &str) -> Result<(), ScreenError> {
+            self.typed.push(text.to_string());
+            Ok(())
+        }
+        fn key_press(&mut self, combo: &KeyCombo) -> Result<(), ScreenError> {
+            self.keys.push(combo.clone());
+            Ok(())
+        }
+    }
+
+    fn make_server(
+        level: SafetyLevel,
+        level_file: Option<PathBuf>,
+        w: u32,
+        h: u32,
+    ) -> ScreenMcpServer<FakeCapture, FakeInput> {
+        ScreenMcpServer::new(
+            ScreenServerConfig {
+                initial_level: level,
+                level_file,
+            },
+            FakeCapture {
+                width: w,
+                height: h,
+            },
+            FakeInput::default(),
+        )
+    }
+
+    #[test]
+    fn initialize_ping_and_unknown_method() {
+        let mut srv = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
+
+        let init = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05"}
+            }))
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(init["result"]["serverInfo"]["name"], MCP_SERVER_NAME);
+
+        // notifications/initialized nao retorna resposta
+        assert!(srv
+            .handle_frame(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .is_none());
+
+        let ping = srv
+            .handle_frame(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+            .unwrap();
+        assert_eq!(ping["result"], json!({}));
+
+        let unknown = srv
+            .handle_frame(json!({"jsonrpc": "2.0", "id": 3, "method": "foo/bar"}))
+            .unwrap();
+        assert_eq!(unknown["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn tools_list_varies_by_safety_level() {
+        let mut off = make_server(SafetyLevel::Off, None, 800, 600);
+        let r_off = off
+            .handle_frame(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .unwrap();
+        assert_eq!(r_off["result"]["tools"].as_array().unwrap().len(), 0);
+
+        let mut obs = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
+        let r_obs = obs
+            .handle_frame(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .unwrap();
+        let obs_names: Vec<&str> = r_obs["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(obs_names, vec!["take_screenshot"]);
+
+        let mut act = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        let r_act = act
+            .handle_frame(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .unwrap();
+        assert_eq!(r_act["result"]["tools"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn input_tools_blocked_in_off_and_observe() {
+        let mut off = make_server(SafetyLevel::Off, None, 800, 600);
+        let r = off
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "take_screenshot", "arguments": {}}
+            }))
+            .unwrap();
+        assert_eq!(r["result"]["isError"], true);
+        assert!(r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("desligado"));
+
+        let mut obs = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
+        let r_click = obs
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "mouse_click", "arguments": {"x": 10, "y": 10}}
+            }))
+            .unwrap();
+        assert_eq!(r_click["result"]["isError"], true);
+    }
+
+    #[test]
+    fn resize_downscales_large_and_preserves_small() {
+        let big = RgbaImage::new(2560, 1440);
+        let (_, info_big) = resize_for_screenshot(big, 1280);
+        assert_eq!(info_big.width, 1280);
+        assert_eq!(info_big.height, 720);
+        assert!((info_big.scale - 0.5).abs() < 1e-6);
+
+        let small = RgbaImage::new(800, 600);
+        let (_, info_small) = resize_for_screenshot(small, 1280);
+        assert_eq!(info_small.width, 800);
+        assert_eq!(info_small.height, 600);
+        assert!((info_small.scale - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn coordinate_mapping_rescales_from_last_screenshot() {
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 2560, 1440);
+        let shot = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "take_screenshot", "arguments": {}}
+            }))
+            .unwrap();
+        assert_eq!(shot["result"]["isError"], false);
+        assert!(shot["result"]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("1280x720 original=2560x1440"));
+
+        let click = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "mouse_click", "arguments": {"x": 640, "y": 360, "button": "right"}}
+            }))
+            .unwrap();
+        assert_eq!(click["result"]["isError"], false);
+        assert_eq!(srv.input.clicks, vec![(1280, 720, MouseButton::Right)]);
+
+        // Fora dos limites da screenshot da erro
+        let oob = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "mouse_click", "arguments": {"x": 2000, "y": 100}}
+            }))
+            .unwrap();
+        assert_eq!(oob["result"]["isError"], true);
+    }
+
+    #[test]
+    fn parse_key_combo_parses_single_and_modifiers() {
+        let c1 = parse_key_combo("ctrl+shift+t").unwrap();
+        assert_eq!(c1.modifiers, vec![ModifierKey::Ctrl, ModifierKey::Shift]);
+        assert_eq!(c1.key, KeyToken::Char('t'));
+
+        let c2 = parse_key_combo("alt+f4").unwrap();
+        assert_eq!(c2.modifiers, vec![ModifierKey::Alt]);
+        assert_eq!(c2.key, KeyToken::Function(4));
+
+        let c3 = parse_key_combo("Enter").unwrap();
+        assert!(c3.modifiers.is_empty());
+        assert_eq!(c3.key, KeyToken::Enter);
+
+        assert!(parse_key_combo("").is_err());
+        assert!(parse_key_combo("ctrl+").is_err());
+        assert!(parse_key_combo("bogus+a").is_err());
+    }
+
+    #[test]
+    fn level_file_updates_dynamically_and_fails_closed() {
+        let tmp = std::env::temp_dir().join(format!(
+            "muse_cowork_level_test_{}.txt",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&tmp, "observe\n").unwrap();
+
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, Some(tmp.clone()), 800, 600);
+        // level-file vence initial_level: bloqueia click em observe
+        let r1 = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "mouse_click", "arguments": {"x": 10, "y": 20}}
+            }))
+            .unwrap();
+        assert_eq!(r1["result"]["isError"], true);
+
+        // Muda arquivo para act sem reiniciar o servidor
+        std::fs::write(&tmp, "act").unwrap();
+        let r2 = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "mouse_click", "arguments": {"x": 10, "y": 20}}
+            }))
+            .unwrap();
+        assert_eq!(r2["result"]["isError"], false);
+
+        // Conteudo invalido -> fail-closed para Off
+        std::fs::write(&tmp, "invalid_garbage").unwrap();
+        let r3 = srv
+            .handle_frame(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+            .unwrap();
+        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
