@@ -499,14 +499,15 @@ impl ChatState {
                 self.pending_starts.remove(session);
             }
         }
+        // Sem turno rodando nem envio em voo, um "Parando..." nao tem mais o que esperar.
+        if !self.is_running(session) {
+            self.stopping_sessions.remove(session);
+        }
     }
 
     /// Um `turn/start` falhou: desfaz so a sua parte do estado otimista.
     pub fn start_failed(&mut self, session: &str, id: u64) {
         self.start_done(session, id);
-        if !self.is_running(session) {
-            self.stopping_sessions.remove(session);
-        }
     }
 }
 
