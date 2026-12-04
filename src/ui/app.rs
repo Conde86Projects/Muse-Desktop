@@ -494,6 +494,7 @@ enum AsyncMsg {
     SendError(String),
     TurnStartFailed {
         session_id: String,
+        was_running: bool,
         error: String,
     },
     InterruptFailed {
@@ -671,8 +672,16 @@ impl MuseCoworkApp {
                 AsyncMsg::SendError(e) => {
                     self.banner_error = Some(e);
                 }
-                AsyncMsg::TurnStartFailed { session_id, error } => {
-                    self.chat.running_sessions.remove(&session_id);
+                AsyncMsg::TurnStartFailed {
+                    session_id,
+                    was_running,
+                    error,
+                } => {
+                    // Um turno anterior ainda roda: nao apaga o estado dele.
+                    if !was_running {
+                        self.chat.running_sessions.remove(&session_id);
+                        self.chat.stopping_sessions.remove(&session_id);
+                    }
                     self.banner_error = Some(error);
                 }
                 AsyncMsg::InterruptFailed { session_id, error } => {
@@ -910,7 +919,7 @@ impl MuseCoworkApp {
         self.composer_text.clear();
         self.chat.push_user_message(&session_id, text.clone());
         // Marca como rodando ja: o Parar funciona antes do primeiro poll drenar turn/started.
-        self.chat.running_sessions.insert(session_id.clone());
+        let was_running = !self.chat.running_sessions.insert(session_id.clone());
 
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -920,6 +929,7 @@ impl MuseCoworkApp {
             {
                 let _ = tx.send(AsyncMsg::TurnStartFailed {
                     session_id,
+                    was_running,
                     error: format!("turn/start falhou: {e}"),
                 });
             }
