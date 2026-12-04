@@ -222,6 +222,8 @@ pub struct ChatState {
     pub approvals: Vec<ApprovalCard>,
     pub input_prompts: Vec<InputPromptCard>,
     pub running_sessions: HashSet<String>,
+    /// Envios (`turn/start`) em voo por sessao: contam como "rodando" ate o host confirmar.
+    pub pending_starts: HashMap<String, u32>,
     pub stopping_sessions: HashSet<String>,
     pub last_host_exit: Option<Vec<String>>,
 }
@@ -443,6 +445,8 @@ impl ChatState {
                 running,
                 terminal,
             } => {
+                // O host falou: o estado otimista dos envios em voo nao vale mais.
+                self.pending_starts.remove(&session);
                 if running {
                     self.running_sessions.insert(session);
                 } else {
@@ -454,6 +458,7 @@ impl ChatState {
             }
             UiEvent::HostExited { stderr_tail } => {
                 self.running_sessions.clear();
+                self.pending_starts.clear();
                 self.stopping_sessions.clear();
                 self.last_host_exit = Some(stderr_tail.clone());
                 let msg = if stderr_tail.is_empty() {
@@ -472,7 +477,24 @@ impl ChatState {
     }
 
     pub fn any_running(&self) -> bool {
-        !self.running_sessions.is_empty()
+        !self.running_sessions.is_empty() || !self.pending_starts.is_empty()
+    }
+
+    pub fn is_running(&self, session: &str) -> bool {
+        self.running_sessions.contains(session) || self.pending_starts.contains_key(session)
+    }
+
+    /// Um `turn/start` falhou: desfaz so a sua parte do estado otimista.
+    pub fn start_failed(&mut self, session: &str) {
+        if let Some(n) = self.pending_starts.get_mut(session) {
+            *n -= 1;
+            if *n == 0 {
+                self.pending_starts.remove(session);
+            }
+        }
+        if !self.is_running(session) {
+            self.stopping_sessions.remove(session);
+        }
     }
 }
 
@@ -494,7 +516,6 @@ enum AsyncMsg {
     SendError(String),
     TurnStartFailed {
         session_id: String,
-        was_running: bool,
         error: String,
     },
     InterruptFailed {
@@ -663,7 +684,7 @@ impl MuseCoworkApp {
                     }
                     // Sincroniza flag running na lista lateral
                     for s in &mut self.sessions {
-                        s.running = self.chat.running_sessions.contains(&s.session_id);
+                        s.running = self.chat.is_running(&s.session_id);
                     }
                     if self.host.as_ref().is_some_and(|h| !h.is_alive()) {
                         self.status_line = "Host desconectado (EOF)".to_string();
@@ -672,16 +693,8 @@ impl MuseCoworkApp {
                 AsyncMsg::SendError(e) => {
                     self.banner_error = Some(e);
                 }
-                AsyncMsg::TurnStartFailed {
-                    session_id,
-                    was_running,
-                    error,
-                } => {
-                    // Um turno anterior ainda roda: nao apaga o estado dele.
-                    if !was_running {
-                        self.chat.running_sessions.remove(&session_id);
-                        self.chat.stopping_sessions.remove(&session_id);
-                    }
+                AsyncMsg::TurnStartFailed { session_id, error } => {
+                    self.chat.start_failed(&session_id);
                     self.banner_error = Some(error);
                 }
                 AsyncMsg::InterruptFailed { session_id, error } => {
@@ -919,7 +932,7 @@ impl MuseCoworkApp {
         self.composer_text.clear();
         self.chat.push_user_message(&session_id, text.clone());
         // Marca como rodando ja: o Parar funciona antes do primeiro poll drenar turn/started.
-        let was_running = !self.chat.running_sessions.insert(session_id.clone());
+        *self.chat.pending_starts.entry(session_id.clone()).or_default() += 1;
 
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -929,7 +942,6 @@ impl MuseCoworkApp {
             {
                 let _ = tx.send(AsyncMsg::TurnStartFailed {
                     session_id,
-                    was_running,
                     error: format!("turn/start falhou: {e}"),
                 });
             }
@@ -976,7 +988,7 @@ impl MuseCoworkApp {
         let Some(host) = self.host.clone() else {
             return;
         };
-        if !self.chat.running_sessions.contains(&session_id) {
+        if !self.chat.is_running(&session_id) {
             return;
         }
         self.chat.stopping_sessions.insert(session_id.clone());
@@ -1766,6 +1778,23 @@ mod tests {
             item_id: "i".into(), text: "abc".into(), output_ref: Some("o".into()), loaded_bytes: 0, has_more: true }]);
         s.append_tool_chunk("s", "i", "abcdef", 6, false);
         match &s.entries_by_session["s"][0] { ChatEntry::Tool { text, .. } => assert_eq!(text, "abcdef"), _ => panic!() }
+    }
+
+    #[test]
+    fn failed_start_keeps_running_turn_state() {
+        let mut s = ChatState::default();
+        s.running_sessions.insert("s1".into());
+        *s.pending_starts.entry("s1".into()).or_default() += 1;
+        s.stopping_sessions.insert("s1".into());
+        s.start_failed("s1");
+        assert!(s.is_running("s1"));
+        assert!(s.stopping_sessions.contains("s1"));
+        // sessao ociosa: falha limpa tudo
+        let mut t = ChatState::default();
+        *t.pending_starts.entry("s2".into()).or_default() += 1;
+        t.stopping_sessions.insert("s2".into());
+        t.start_failed("s2");
+        assert!(!t.is_running("s2") && t.stopping_sessions.is_empty());
     }
 
     #[test]
