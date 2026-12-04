@@ -121,7 +121,22 @@ pub fn parse_key_combo(raw: &str) -> Result<KeyCombo, ScreenError> {
         return Err(ScreenError::InvalidInput("tecla vazia".to_string()));
     }
 
-    let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    // A tecla "+" colide com o separador: "+" e "ctrl++" terminam na propria tecla '+'.
+    let (head, plus_key) = if trimmed == "+" {
+        ("", true)
+    } else if let Some(h) = trimmed.strip_suffix("++") {
+        (h, true)
+    } else {
+        (trimmed, false)
+    };
+    let mut parts: Vec<&str> = if head.is_empty() && plus_key {
+        vec![]
+    } else {
+        head.split('+').map(str::trim).collect()
+    };
+    if plus_key {
+        parts.push("+");
+    }
     if parts.iter().any(|p| p.is_empty()) {
         return Err(ScreenError::InvalidInput(format!(
             "combinacao de teclas invalida: '{raw}'"
@@ -279,6 +294,10 @@ pub fn map_click_coordinates(
 /// Trait de captura de tela para permitir testes sem display.
 pub trait ScreenCapture: Send {
     fn capture(&mut self, target: CaptureTarget) -> Result<RgbaImage, ScreenError>;
+    /// Canto superior esquerdo da ultima captura na tela (clique e absoluto).
+    fn origin(&self) -> (i32, i32) {
+        (0, 0)
+    }
 }
 
 /// Trait de driver de mouse/teclado para permitir testes sem display.
@@ -289,7 +308,10 @@ pub trait InputDriver: Send {
 }
 
 /// Implementacao real usando `xcap`.
-pub struct XcapCapture;
+#[derive(Default)]
+pub struct XcapCapture {
+    origin: (i32, i32),
+}
 
 impl ScreenCapture for XcapCapture {
     fn capture(&mut self, target: CaptureTarget) -> Result<RgbaImage, ScreenError> {
@@ -310,19 +332,25 @@ impl ScreenCapture for XcapCapture {
                     .ok_or_else(|| {
                         ScreenError::PlatformUnsupported("nenhum monitor encontrado".to_string())
                     })?;
+                self.origin = (monitor.x(), monitor.y());
                 monitor.capture_image().map_err(map_xcap_error)
             }
             CaptureTarget::ActiveWindow => {
                 let windows = xcap::Window::all().map_err(map_xcap_error)?;
                 let active = windows
                     .iter()
-                    .find(|w| !w.is_minimized() && w.width() > 0 && w.height() > 0)
+                    .find(|w| w.is_focused() && !w.is_minimized() && w.width() > 0 && w.height() > 0)
                     .ok_or_else(|| {
                         ScreenError::CaptureFailed("nenhuma janela ativa encontrada".to_string())
                     })?;
+                self.origin = (active.x(), active.y());
                 active.capture_image().map_err(map_xcap_error)
             }
         }
+    }
+
+    fn origin(&self) -> (i32, i32) {
+        self.origin
     }
 }
 
@@ -424,18 +452,27 @@ impl InputDriver for EnigoInputDriver {
             KeyToken::Char(c) => Key::Unicode(c),
         };
 
+        // Solta sempre o que foi pressionado, mesmo se uma tecla falhar no meio.
+        let mut pressed = Vec::new();
+        let mut result = Ok(());
         for k in &mod_keys {
-            enigo
-                .key(*k, Direction::Press)
-                .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+            match enigo.key(*k, Direction::Press) {
+                Ok(()) => pressed.push(*k),
+                Err(e) => {
+                    result = Err(ScreenError::InputFailed(e.to_string()));
+                    break;
+                }
+            }
         }
-        let click_res = enigo
-            .key(main_key, Direction::Click)
-            .map_err(|e| ScreenError::InputFailed(e.to_string()));
-        for k in mod_keys.iter().rev() {
+        if result.is_ok() {
+            result = enigo
+                .key(main_key, Direction::Click)
+                .map_err(|e| ScreenError::InputFailed(e.to_string()));
+        }
+        for k in pressed.iter().rev() {
             let _ = enigo.key(*k, Direction::Release);
         }
-        click_res
+        result
     }
 }
 
@@ -452,11 +489,12 @@ pub struct ScreenMcpServer<C: ScreenCapture, I: InputDriver> {
     capture: C,
     input: I,
     last_shot: Option<ScaledImageInfo>,
+    origin: (i32, i32),
 }
 
 impl ScreenMcpServer<XcapCapture, EnigoInputDriver> {
     pub fn new_system(config: ScreenServerConfig) -> Self {
-        Self::new(config, XcapCapture, EnigoInputDriver)
+        Self::new(config, XcapCapture::default(), EnigoInputDriver)
     }
 }
 
@@ -467,6 +505,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             capture,
             input,
             last_shot: None,
+            origin: (0, 0),
         }
     }
 
@@ -612,6 +651,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         }
 
         self.last_shot = Some(info);
+        self.origin = self.capture.origin();
         let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
         let meta = format!(
             "{}x{} original={}x{} scale={:.6}",
@@ -656,12 +696,15 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             }
         };
 
-        let (rx, ry) = match map_click_coordinates(x as i32, y as i32, self.last_shot) {
+        let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) else {
+            return tool_error("coordenadas fora do intervalo permitido");
+        };
+        let (rx, ry) = match map_click_coordinates(x, y, self.last_shot) {
             Ok(coords) => coords,
             Err(e) => return tool_error(&e.to_string()),
         };
 
-        if let Err(e) = self.input.mouse_click(rx, ry, button) {
+        if let Err(e) = self.input.mouse_click(rx.saturating_add(self.origin.0), ry.saturating_add(self.origin.1), button) {
             return tool_error(&e.to_string());
         }
 
@@ -1090,5 +1133,13 @@ mod tests {
         assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 0);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn plus_key_combos() {
+        assert!(parse_key_combo("+").is_ok());
+        let c = parse_key_combo("ctrl++").unwrap();
+        assert_eq!(c.modifiers, vec![ModifierKey::Ctrl]);
+        assert!(parse_key_combo("ctrl+").is_err());
     }
 }

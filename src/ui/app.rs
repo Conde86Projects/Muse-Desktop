@@ -101,6 +101,49 @@ fn write_level_file(path: &Path, level: SafetyLevel) -> Result<(), String> {
 }
 
 /// Trunca resumo de approval em no maximo `max_chars` caracteres.
+/// Converte `session/read.history.items` em entradas de chat (melhor esforco:
+/// so mensagens de usuario/assistente com texto).
+pub fn history_entries(read: &serde_json::Value) -> Vec<ChatEntry> {
+    let items = read
+        .pointer("/history/items")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for item in items {
+        let kind = item.get("kind").and_then(serde_json::Value::as_str).unwrap_or("");
+        let text = item
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                item.get("content").and_then(serde_json::Value::as_array).map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("")
+                })
+            })
+            .unwrap_or_default();
+        if text.is_empty() {
+            continue;
+        }
+        let item_id = item
+            .get("itemId")
+            .or_else(|| item.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        match kind {
+            "userMessage" => out.push(ChatEntry::User { text }),
+            "agentMessage" => out.push(ChatEntry::Assistant { item_id, text }),
+            _ => {}
+        }
+    }
+    out
+}
+
 pub fn truncate_summary(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() <= max_chars {
@@ -210,6 +253,11 @@ impl ChatState {
                 .rev()
                 .find(|e| matches!(e, ChatEntry::Tool { item_id: id, .. } if id == item_id))
             {
+                // item/readOutput devolve a saida desde o byte 0: o primeiro bloco
+                // substitui o que ja veio por item/delta (evita duplicar o prefixo).
+                if *loaded_bytes == 0 {
+                    text.clear();
+                }
                 text.push_str(chunk);
                 *loaded_bytes = next_offset;
                 *more = has_more;
@@ -340,7 +388,10 @@ impl ChatState {
                     if !truncated.is_empty() {
                         existing.summary = truncated;
                     }
-                    existing.choices = choices;
+                    // approval/updated pode vir so com o novo requirementId.
+                    if !choices.is_empty() {
+                        existing.choices = choices;
+                    }
                     existing.busy = false;
                 } else {
                     self.approvals.push(ApprovalCard {
@@ -441,6 +492,14 @@ enum AsyncMsg {
     },
     PollCompleted(PollResult),
     SendError(String),
+    InterruptFailed {
+        session_id: String,
+        error: String,
+    },
+    SessionHistory {
+        session_id: String,
+        entries: Vec<ChatEntry>,
+    },
     ApprovalFinished {
         session_id: String,
         approval_id: String,
@@ -545,10 +604,20 @@ impl MuseCoworkApp {
                     self.poller = Some(poller);
                     self.sessions = sessions;
                     self.banner_error = None;
-                    if self.active_session_id.is_none() {
+                    // Uma sessao do host anterior nao vale neste host.
+                    let still_valid = self.active_session_id.as_ref().is_some_and(|id| {
+                        self.sessions.iter().any(|s| &s.session_id == id)
+                    });
+                    if !still_valid {
                         self.active_session_id =
                             self.sessions.first().map(|s| s.session_id.clone());
                     }
+                    self.chat.running_sessions = self
+                        .sessions
+                        .iter()
+                        .filter(|s| s.running)
+                        .map(|s| s.session_id.clone())
+                        .collect();
                     self.kick_poll();
                 }
                 AsyncMsg::HostError(e) => {
@@ -594,6 +663,19 @@ impl MuseCoworkApp {
                 }
                 AsyncMsg::SendError(e) => {
                     self.banner_error = Some(e);
+                }
+                AsyncMsg::InterruptFailed { session_id, error } => {
+                    self.chat.stopping_sessions.remove(&session_id);
+                    self.banner_error = Some(error);
+                }
+                AsyncMsg::SessionHistory {
+                    session_id,
+                    entries,
+                } => {
+                    let slot = self.chat.entries_by_session.entry(session_id).or_default();
+                    if slot.is_empty() {
+                        *slot = entries;
+                    }
                 }
                 AsyncMsg::ApprovalFinished {
                     session_id,
@@ -829,6 +911,37 @@ impl MuseCoworkApp {
         self.kick_poll();
     }
 
+    /// Retoma a sessao no host e carrega o historico (so se o chat local estiver vazio).
+    fn load_session(&mut self, session_id: String) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        if self
+            .chat
+            .entries_by_session
+            .get(&session_id)
+            .is_some_and(|e| !e.is_empty())
+        {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = host.resume_session(&session_id).await {
+                let _ = tx.send(AsyncMsg::SendError(format!("session/resume falhou: {e}")));
+                return;
+            }
+            match host.read_session(&session_id, false).await {
+                Ok(read) => {
+                    let entries = history_entries(&read);
+                    let _ = tx.send(AsyncMsg::SessionHistory { session_id, entries });
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::SendError(format!("session/read falhou: {e}")));
+                }
+            }
+        });
+    }
+
     fn trigger_interrupt(&mut self) {
         let Some(session_id) = self.active_session_id.clone() else {
             return;
@@ -836,11 +949,17 @@ impl MuseCoworkApp {
         let Some(host) = self.host.clone() else {
             return;
         };
+        if !self.chat.running_sessions.contains(&session_id) {
+            return;
+        }
         self.chat.stopping_sessions.insert(session_id.clone());
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             if let Err(e) = host.interrupt(&session_id, None).await {
-                let _ = tx.send(AsyncMsg::SendError(format!("turn/interrupt falhou: {e}")));
+                let _ = tx.send(AsyncMsg::InterruptFailed {
+                    session_id,
+                    error: format!("turn/interrupt falhou: {e}"),
+                });
             }
         });
         self.kick_poll();
@@ -1098,6 +1217,7 @@ impl MuseCoworkApp {
                         let label = format!("{prefix}{}", s.title);
                         if ui.selectable_label(is_active, label).clicked() {
                             self.active_session_id = Some(s.session_id.clone());
+                            self.load_session(s.session_id.clone());
                         }
                     }
                 });
@@ -1185,8 +1305,10 @@ impl MuseCoworkApp {
                                         egui::CollapsingHeader::new(
                                             egui::RichText::new("Raciocinio").color(TEXT_MUTED),
                                         )
-                                        .id_salt(format!("thinking_{item_id}_{idx}"))
-                                        .open(Some(*open))
+                                        // O id muda quando o item fecha: o estado reinicia (fechado)
+                                        // e depois o usuario abre/fecha livremente.
+                                        .id_salt(format!("thinking_{item_id}_{idx}_{open}"))
+                                        .default_open(*open)
                                         .show(ui, |ui| {
                                             ui.label(
                                                 egui::RichText::new(text)
@@ -1215,10 +1337,14 @@ impl MuseCoworkApp {
                                                     .small()
                                                     .color(WARN_AMBER),
                                                 );
-                                                let preview = truncate_summary(
-                                                    text,
-                                                    TOOL_OUTPUT_PREVIEW_CHARS,
-                                                );
+                                                let preview = if *loaded_bytes > 0 {
+                                                    text.clone()
+                                                } else {
+                                                    truncate_summary(
+                                                        text,
+                                                        TOOL_OUTPUT_PREVIEW_CHARS,
+                                                    )
+                                                };
                                                 ui.label(egui::RichText::new(preview).monospace());
                                                 if let Some(oref) = output_ref {
                                                     if *has_more && ui.button("Carregar mais").clicked() {
@@ -1531,7 +1657,7 @@ impl eframe::App for MuseCoworkApp {
         self.drain_async_messages();
 
         // Atalho global Esc -> turn/interrupt
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.pending_act_dialog && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.trigger_interrupt();
         }
 
@@ -1578,6 +1704,42 @@ fn apply_high_contrast_dark_theme(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_update_without_choices_keeps_buttons() {
+        let mut s = ChatState::default();
+        let ev = |req: &str, choices: Vec<ApprovalChoice>, upd| UiEvent::ApprovalRequest {
+            session: "s1".into(),
+            approval_id: "a1".into(),
+            requirement_id: json!(req),
+            tool_name: "shell".into(),
+            summary: "x".into(),
+            choices,
+            updated: upd,
+        };
+        let c = ApprovalChoice { choice_id: "allow".into(), label: "P".into(), decision: None, scope: None };
+        s.apply(ev("r1", vec![c], false));
+        s.apply(ev("r2", vec![], true));
+        assert_eq!(s.approvals[0].choices.len(), 1);
+    }
+
+    #[test]
+    fn history_entries_maps_messages() {
+        let read = json!({"history":{"items":[
+            {"kind":"userMessage","text":"oi"},
+            {"kind":"agentMessage","itemId":"i1","content":[{"text":"ola"}]},
+            {"kind":"tool","text":"x"}]}});
+        assert_eq!(history_entries(&read).len(), 2);
+    }
+
+    #[test]
+    fn tool_chunk_replaces_delta_prefix() {
+        let mut s = ChatState::default();
+        s.entries_by_session.insert("s".into(), vec![ChatEntry::Tool {
+            item_id: "i".into(), text: "abc".into(), output_ref: Some("o".into()), loaded_bytes: 0, has_more: true }]);
+        s.append_tool_chunk("s", "i", "abcdef", 6, false);
+        match &s.entries_by_session["s"][0] { ChatEntry::Tool { text, .. } => assert_eq!(text, "abcdef"), _ => panic!() }
+    }
 
     #[test]
     fn truncate_summary_respects_limit() {

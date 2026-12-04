@@ -1370,8 +1370,8 @@ fn parse_session_info(v: &Value) -> SessionInfo {
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| {
-            if session_id.len() > 8 {
-                format!("Sessao {}", &session_id[..8])
+            if session_id.chars().count() > 8 {
+                format!("Sessao {}", session_id.chars().take(8).collect::<String>())
             } else if !session_id.is_empty() {
                 format!("Sessao {session_id}")
             } else {
@@ -2491,5 +2491,11 @@ mod tests {
         assert!(worktree::validate_worktree_path(&ws, "../escape").is_err());
         assert!(worktree::validate_worktree_path(&ws, "has space").is_err());
         assert!(worktree::validate_ref_name("--exec", "branch").is_err());
+    }
+
+    #[test]
+    fn session_title_with_multibyte_id_does_not_panic() {
+        let info = parse_session_info(&json!({"sessionId": "a\u{e9}\u{e9}\u{e9}\u{e9}"}));
+        assert!(info.title.starts_with("Sessao"));
     }
 }
