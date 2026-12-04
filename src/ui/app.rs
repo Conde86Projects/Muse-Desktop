@@ -492,6 +492,10 @@ enum AsyncMsg {
     },
     PollCompleted(PollResult),
     SendError(String),
+    TurnStartFailed {
+        session_id: String,
+        error: String,
+    },
     InterruptFailed {
         session_id: String,
         error: String,
@@ -618,6 +622,9 @@ impl MuseCoworkApp {
                         .filter(|s| s.running)
                         .map(|s| s.session_id.clone())
                         .collect();
+                    if let Some(id) = self.active_session_id.clone() {
+                        self.load_session(id);
+                    }
                     self.kick_poll();
                 }
                 AsyncMsg::HostError(e) => {
@@ -663,6 +670,10 @@ impl MuseCoworkApp {
                 }
                 AsyncMsg::SendError(e) => {
                     self.banner_error = Some(e);
+                }
+                AsyncMsg::TurnStartFailed { session_id, error } => {
+                    self.chat.running_sessions.remove(&session_id);
+                    self.banner_error = Some(error);
                 }
                 AsyncMsg::InterruptFailed { session_id, error } => {
                     self.chat.stopping_sessions.remove(&session_id);
@@ -898,6 +909,8 @@ impl MuseCoworkApp {
         let moved_root = self.session_moved_roots.get(&session_id).cloned();
         self.composer_text.clear();
         self.chat.push_user_message(&session_id, text.clone());
+        // Marca como rodando ja: o Parar funciona antes do primeiro poll drenar turn/started.
+        self.chat.running_sessions.insert(session_id.clone());
 
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -905,7 +918,10 @@ impl MuseCoworkApp {
                 .send_input(&session_id, &text, moved_root.as_deref())
                 .await
             {
-                let _ = tx.send(AsyncMsg::SendError(format!("turn/start falhou: {e}")));
+                let _ = tx.send(AsyncMsg::TurnStartFailed {
+                    session_id,
+                    error: format!("turn/start falhou: {e}"),
+                });
             }
         });
         self.kick_poll();
@@ -916,18 +932,19 @@ impl MuseCoworkApp {
         let Some(host) = self.host.clone() else {
             return;
         };
-        if self
+        // O resume sempre vai (o host pode ter reiniciado); o historico so se o chat estiver vazio.
+        let has_history = self
             .chat
             .entries_by_session
             .get(&session_id)
-            .is_some_and(|e| !e.is_empty())
-        {
-            return;
-        }
+            .is_some_and(|e| !e.is_empty());
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             if let Err(e) = host.resume_session(&session_id).await {
                 let _ = tx.send(AsyncMsg::SendError(format!("session/resume falhou: {e}")));
+                return;
+            }
+            if has_history {
                 return;
             }
             match host.read_session(&session_id, false).await {
