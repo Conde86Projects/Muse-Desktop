@@ -1637,7 +1637,8 @@ impl MuseCoworkApp {
                 let bin_resp = ui.add_sized(
                     egui::vec2(ui.available_width(), 36.0),
                     egui::TextEdit::singleline(&mut self.config.muse_binary)
-                        .hint_text("muse ou caminho completo"),
+                        .hint_text("muse ou caminho completo")
+                        .margin(egui::Margin::symmetric(12.0, 9.0)),
                 );
                 if bin_resp.lost_focus() {
                     self.persist_config();
@@ -1694,7 +1695,8 @@ impl MuseCoworkApp {
                     ui.add_sized(
                         egui::vec2(280.0, 36.0),
                         egui::TextEdit::singleline(&mut self.new_project_input)
-                            .hint_text("Caminho da pasta..."),
+                            .hint_text("Caminho da pasta...")
+                            .margin(egui::Margin::symmetric(12.0, 9.0)),
                     );
                     if ui.add(secondary_button("Adicionar")).clicked() {
                         let p = self.new_project_input.trim().to_string();
@@ -1856,12 +1858,14 @@ impl MuseCoworkApp {
         });
         ui.add_space(4.0);
         // Busca: filtra a lista pelo titulo. Campo de busca com a mesma
-        // altura dos botoes (36), para nao ficar miudo no meio da lateral.
+        // altura dos botoes (36), com o texto centralizado na vertical.
+        // Sem a margem vertical simetrica o texto ficava grudado no topo.
         ui.add_sized(
             egui::vec2(ui.available_width(), 36.0),
             egui::TextEdit::singleline(&mut self.session_filter)
                 .hint_text("Buscar nas sessões")
-                .font(egui::TextStyle::Body),
+                .font(egui::TextStyle::Body)
+                .margin(egui::Margin::symmetric(12.0, 9.0)),
         );
         ui.add_space(4.0);
 
