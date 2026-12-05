@@ -1159,7 +1159,7 @@ impl MuseHost {
                 json!({
                     "commandId": new_command_id(),
                     "sessionId": session_id,
-                    "approvalMode": mode,
+                    "mode": mode,
                 }),
             )
             .await

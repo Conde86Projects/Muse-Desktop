@@ -5,7 +5,7 @@
 //! cargo test --test real_host -- --ignored --nocapture
 //! ```
 //!
-//! Cobre handshake, `session/list`, `model/list` e `session/start`. Nao envia turno: isso
+//! Cobre handshake, `session/list`, `model/list`, `session/start` e `session/setApprovalMode`. Nao envia turno: isso
 //! gastaria cota do modelo.
 
 use std::time::Duration;
@@ -48,6 +48,12 @@ async fn real_host_handshake_models_and_session() {
         .expect("model/list");
     println!("model/list: {models}");
     assert!(models.get("models").is_some(), "resposta sem `models`: {models}");
+
+    for mode in ["workspace", "ask"] {
+        host.set_approval_mode(&session.session_id, mode)
+            .await
+            .unwrap_or_else(|e| panic!("session/setApprovalMode {mode}: {e}"));
+    }
 
     host.stop(Duration::from_secs(3)).await;
     assert!(!host.is_alive());
