@@ -588,7 +588,27 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         }
     }
 
+    /// Avisa a UI de que o agente esta usando a tela (ela mostra a borda azul). So conta quando
+    /// o Computer Use esta ligado; sem arquivo de nivel nao ha UI para avisar.
+    fn mark_activity(&self) {
+        if let Some(level_file) = &self.config.level_file {
+            let _ = std::fs::write(activity_file_path(level_file), now_unix_ms().to_string());
+        }
+    }
+
     fn handle_tool_call(&mut self, params: &Value) -> Value {
+        let active = self.current_safety_level() != SafetyLevel::Off;
+        if active {
+            self.mark_activity();
+        }
+        let result = self.run_tool_call(params);
+        if active {
+            self.mark_activity();
+        }
+        result
+    }
+
+    fn run_tool_call(&mut self, params: &Value) -> Value {
         let level = self.current_safety_level();
         if level == SafetyLevel::Off {
             return tool_error("Computer Use desligado");
@@ -787,6 +807,26 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         }
         Ok(())
     }
+}
+
+/// Arquivo (ao lado do arquivo de nivel) onde o servidor grava a hora da ultima ferramenta usada.
+pub fn activity_file_path(level_file: &Path) -> PathBuf {
+    level_file.with_file_name("computer_use_activity.txt")
+}
+
+pub fn now_unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// `stamp` e o conteudo do arquivo de atividade; vale se for de menos de `window_ms` atras.
+pub fn activity_is_recent(stamp: &str, now_ms: u128, window_ms: u128) -> bool {
+    stamp
+        .trim()
+        .parse::<u128>()
+        .is_ok_and(|t| now_ms.saturating_sub(t) < window_ms)
 }
 
 pub fn read_level_file_fail_closed(path: &Path) -> SafetyLevel {
@@ -1174,5 +1214,15 @@ mod tests {
         let r = call(&mut srv, "mouse_click", json!({"x": 4294967396_i64, "y": 100}));
         assert_eq!(r["result"]["isError"], true);
         assert!(srv.input.clicks.is_empty());
+    }
+
+    #[test]
+    fn activity_stamp_is_recent_only_inside_the_window() {
+        assert!(activity_is_recent("10000", 11_000, 4_000));
+        assert!(!activity_is_recent("10000", 14_000, 4_000));
+        assert!(activity_is_recent("20000
+", 11_000, 4_000), "relogio atras conta como recente");
+        assert!(!activity_is_recent("", 11_000, 4_000));
+        assert!(!activity_is_recent("lixo", 11_000, 4_000));
     }
 }

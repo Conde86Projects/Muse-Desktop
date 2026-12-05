@@ -838,6 +838,8 @@ pub struct SessionInfo {
     pub approval_mode: Option<String>,
     pub model: Option<String>,
     pub workspace_root: Option<String>,
+    /// `updatedAt` (RFC 3339, UTC) do `session/list`; vazio numa sessao recem-criada.
+    pub updated_at: Option<String>,
 }
 
 /// Host MSP completo com gerenciamento de sessoes, anti-replay e pump de eventos.
@@ -1363,6 +1365,11 @@ fn parse_session_info(v: &Value) -> SessionInfo {
         model: v.get("model").and_then(Value::as_str).map(str::to_string),
         workspace_root: v
             .get("workspaceRoot")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        updated_at: v
+            .get("updatedAt")
+            .or_else(|| v.get("lastActivityAt"))
             .and_then(Value::as_str)
             .map(str::to_string),
     }

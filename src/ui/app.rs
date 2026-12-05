@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-use crate::mcp::screen_server::SafetyLevel;
+use crate::mcp::screen_server::{activity_file_path, activity_is_recent, now_unix_ms, SafetyLevel};
 use crate::protocol::worktree;
 use crate::protocol::muse_rpc::{
     ApprovalChoice, MuseHost, PollResult, SandboxMode, SerializedPoller, SessionInfo,
@@ -846,6 +846,7 @@ pub struct MuseCoworkApp {
     new_project_input: String,
     isolate_worktree: bool,
     approval_mode: String,
+    session_filter: String,
     sandbox_mode: SandboxMode,
 
     host: Option<Arc<MuseHost>>,
@@ -896,6 +897,7 @@ impl MuseCoworkApp {
             new_project_input: String::new(),
             isolate_worktree: false,
             approval_mode: "workspace".to_string(),
+            session_filter: String::new(),
             sandbox_mode: SandboxMode::Workspace,
             host: None,
             host_workspace: None,
@@ -1742,11 +1744,11 @@ impl MuseCoworkApp {
                         status_dot(ui, connected);
                         ui.label(
                             egui::RichText::new(if connected {
-                                "Host conectado"
+                                "Conectado"
                             } else if self.connecting {
                                 "Conectando…"
                             } else {
-                                "Host desconectado"
+                                "Desconectado"
                             })
                             .small()
                             .color(text_muted()),
@@ -1823,14 +1825,12 @@ impl MuseCoworkApp {
                 && connected;
             // Sem botao de conectar: o app conecta sozinho; falhas se resolvem em Configuracoes.
             if same_workspace {
-                // So um botao cheio por vez: com uma sessao aberta o preenchido e o "Enviar".
-                let btn = if self.active_session_id.is_none() {
+                // Botao principal sempre cheio, como no app de referencia.
+                let btn =
                     egui::Button::new(egui::RichText::new("+ Nova sessão").color(bg_root()).strong())
                         .fill(accent_ink())
-                } else {
-                    egui::Button::new("+ Nova sessão")
-                }
-                .min_size(egui::vec2(width, 34.0));
+                        .min_size(egui::vec2(width, 38.0))
+                        .corner_radius(10.0);
                 if ui.add(btn).clicked() {
                     self.start_new_session();
                 }
@@ -1855,6 +1855,14 @@ impl MuseCoworkApp {
             );
         });
         ui.add_space(4.0);
+        // Busca: filtra a lista pelo titulo.
+        ui.add(
+            egui::TextEdit::singleline(&mut self.session_filter)
+                .hint_text("Buscar nas sessões")
+                .font(egui::TextStyle::Small)
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
 
         let has_worktree = self.active_session_id.as_ref().is_some_and(|id| {
             self.session_moved_roots.contains_key(id) && !self.chat.is_running(id)
@@ -1862,23 +1870,55 @@ impl MuseCoworkApp {
         if has_worktree && ui.button("Remover worktree da sessão").clicked() {
             self.remove_active_worktree();
         }
+        let sessions = self.sessions.clone();
+        let query = self.session_filter.trim().to_lowercase();
+        let groups = group_sessions(&sessions, &query, chrono::Local::now().fixed_offset());
+        let active = self.active_session_id.clone();
+        let mut open_session: Option<String> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if self.sessions.is_empty() {
+            if sessions.is_empty() {
                 ui.label(egui::RichText::new("Nenhuma sessão.").small().color(text_muted()));
+            } else if groups.is_empty() {
+                ui.label(egui::RichText::new("Nada encontrado.").small().color(text_muted()));
             }
-            for s in self.sessions.clone() {
-                let is_active = self.active_session_id.as_deref() == Some(s.session_id.as_str());
-                let label = if s.running { format!("{}  (em andamento)", s.title) } else { s.title.clone() };
-                let resp = ui.add_sized(
-                    [ui.available_width(), 28.0],
-                    egui::SelectableLabel::new(is_active, label),
-                );
-                if resp.clicked() {
-                    self.active_session_id = Some(s.session_id.clone());
-                    self.load_session(s.session_id.clone());
-                }
+            for g in &groups {
+                let total: usize = g.projects.iter().map(|(_, l)| l.len()).sum();
+                // Hoje aberto, os outros recolhidos; numa busca tudo abre para mostrar os achados.
+                egui::CollapsingHeader::new(
+                    egui::RichText::new(format!("{}  {total}", g.bucket.label())).strong().small(),
+                )
+                .id_salt(("day_group", g.bucket.label()))
+                .default_open(g.bucket == DayBucket::Today)
+                .open(if query.is_empty() { None } else { Some(true) })
+                .show(ui, |ui| {
+                    let several = g.projects.len() > 1;
+                    for (project, list) in &g.projects {
+                        if several {
+                            ui.label(egui::RichText::new(project).small().color(text_muted()));
+                        }
+                        for s in list {
+                            let is_active = active.as_deref() == Some(s.session_id.as_str());
+                            let label = if s.running {
+                                format!("{}  (em andamento)", s.title)
+                            } else {
+                                s.title.clone()
+                            };
+                            let resp = ui.add_sized(
+                                [ui.available_width(), 30.0],
+                                egui::SelectableLabel::new(is_active, egui::RichText::new(label).small()),
+                            );
+                            if resp.clicked() {
+                                open_session = Some(s.session_id.clone());
+                            }
+                        }
+                    }
+                });
             }
         });
+        if let Some(id) = open_session {
+            self.active_session_id = Some(id.clone());
+            self.load_session(id);
+        }
     }
 
     fn render_center(&mut self, ctx: &egui::Context) {
@@ -2596,6 +2636,14 @@ impl eframe::App for MuseCoworkApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_async_messages();
+        // Borda azul pulsando enquanto o agente usa a tela; confere o arquivo a cada 250 ms.
+        if self.config.computer_use_level != SafetyLevel::Off
+            && std::fs::read_to_string(activity_file_path(&self.level_file))
+                .is_ok_and(|s| activity_is_recent(&s, now_unix_ms(), AGENT_ACTIVE_WINDOW_MS))
+        {
+            show_agent_overlay(ctx);
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
         if self.auto_connect && !self.connecting {
             if let Some(proj) = self.selected_project.clone() {
                 let ok = self.host.as_ref().is_some_and(|h| h.is_alive())
@@ -2784,6 +2832,139 @@ fn status_dot(ui: &mut egui::Ui, on: bool) {
 }
 
 /// Ultimo componente do caminho, para nao mostrar a pasta inteira na barra lateral.
+/// Faixa de dia de uma sessao na barra lateral, no fuso local do usuario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DayBucket {
+    Today,
+    Yesterday,
+    Earlier,
+}
+
+impl DayBucket {
+    const ALL: [DayBucket; 3] = [DayBucket::Today, DayBucket::Yesterday, DayBucket::Earlier];
+
+    fn label(self) -> &'static str {
+        match self {
+            DayBucket::Today => "Hoje",
+            DayBucket::Yesterday => "Ontem",
+            DayBucket::Earlier => "Anteriores",
+        }
+    }
+}
+
+/// `updated_at` e RFC 3339 em UTC; o dia vale no fuso de `now` (as 21h no Brasil o UTC ja e
+/// o dia seguinte). Sem data (sessao recem-criada) conta como hoje.
+fn day_bucket(updated_at: Option<&str>, now: chrono::DateTime<chrono::FixedOffset>) -> DayBucket {
+    let Some(ts) = updated_at.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else {
+        return DayBucket::Today;
+    };
+    let day = ts.with_timezone(now.offset()).date_naive();
+    match (now.date_naive() - day).num_days() {
+        d if d <= 0 => DayBucket::Today,
+        1 => DayBucket::Yesterday,
+        _ => DayBucket::Earlier,
+    }
+}
+
+/// Sessoes de um dia, repartidas por projeto na ordem em que aparecem.
+struct DayGroup<'a> {
+    bucket: DayBucket,
+    projects: Vec<(String, Vec<&'a SessionInfo>)>,
+}
+
+/// Filtra por titulo, ordena da mais recente para a mais antiga e agrupa por dia e projeto.
+/// So devolve os dias que tem sessoes.
+fn group_sessions<'a>(
+    sessions: &'a [SessionInfo],
+    query: &str,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Vec<DayGroup<'a>> {
+    let query = query.trim().to_lowercase();
+    let mut shown: Vec<&SessionInfo> = sessions
+        .iter()
+        .filter(|s| query.is_empty() || s.title.to_lowercase().contains(&query))
+        .collect();
+    // "9" > qualquer ano: sessao sem data (recem-criada) fica no topo.
+    shown.sort_by(|a, b| {
+        let key = |s: &SessionInfo| s.updated_at.clone().unwrap_or_else(|| "9".to_string());
+        key(b).cmp(&key(a))
+    });
+    DayBucket::ALL
+        .into_iter()
+        .filter_map(|bucket| {
+            let mut projects: Vec<(String, Vec<&SessionInfo>)> = Vec::new();
+            for s in shown.iter().filter(|s| day_bucket(s.updated_at.as_deref(), now) == bucket) {
+                let name = s
+                    .workspace_root
+                    .as_deref()
+                    .map(project_name)
+                    .unwrap_or_else(|| "Sem projeto".to_string());
+                match projects.iter_mut().find(|(n, _)| *n == name) {
+                    Some((_, list)) => list.push(s),
+                    None => projects.push((name, vec![s])),
+                }
+            }
+            (!projects.is_empty()).then_some(DayGroup { bucket, projects })
+        })
+        .collect()
+}
+
+/// Por quanto tempo depois da ultima ferramenta o agente ainda conta como "usando a tela".
+const AGENT_ACTIVE_WINDOW_MS: u128 = 4_000;
+
+/// Aviso de que o agente esta vendo ou controlando a tela: quatro faixas azuis nas bordas
+/// (a de cima leva o texto), sempre no topo, sem foco e deixando o mouse passar. Sao janelas
+/// opacas de proposito: janela transparente em tela cheia nao e confiavel no Windows.
+fn show_agent_overlay(ctx: &egui::Context) {
+    let Some(screen) = ctx.input(|i| i.viewport().monitor_size) else {
+        return;
+    };
+    const EDGE: f32 = 6.0;
+    const BANNER: f32 = 26.0;
+    let strips = [
+        ("top", egui::pos2(0.0, 0.0), egui::vec2(screen.x, BANNER)),
+        ("bottom", egui::pos2(0.0, screen.y - EDGE), egui::vec2(screen.x, EDGE)),
+        ("left", egui::pos2(0.0, BANNER), egui::vec2(EDGE, screen.y - BANNER - EDGE)),
+        ("right", egui::pos2(screen.x - EDGE, BANNER), egui::vec2(EDGE, screen.y - BANNER - EDGE)),
+    ];
+    // Pulsa entre dois tons de azul.
+    let pulse = 0.5 + 0.5 * (ctx.input(|i| i.time) as f32 * 3.0).sin();
+    let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * pulse) as u8;
+    let blue = egui::Color32::from_rgb(lerp(0x1d, 0x3b), lerp(0x4e, 0x82), lerp(0xd8, 0xf6));
+    for (name, pos, size) in strips {
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Muse usando a tela")
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_mouse_passthrough(true)
+            .with_taskbar(false)
+            .with_active(false)
+            .with_resizable(false)
+            .with_position(pos)
+            .with_inner_size(size);
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of(("muse_agent_overlay", name)),
+            builder,
+            |ctx, _class| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(blue))
+                    .show(ctx, |ui| {
+                        if name == "top" {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Muse está usando a tela")
+                                        .color(egui::Color32::WHITE)
+                                        .strong(),
+                                );
+                            });
+                        }
+                    });
+                ctx.request_repaint();
+            },
+        );
+    }
+}
+
 fn project_name(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -3288,5 +3469,70 @@ mod tests {
         assert!(state.is_running("s1"));
         state.start_failed("s1", b);
         assert!(!state.is_running("s1"));
+    }
+
+    fn session(id: &str, title: &str, root: &str, updated: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            session_id: id.into(),
+            title: title.into(),
+            status: "idle".into(),
+            running: false,
+            approval_mode: None,
+            model: None,
+            workspace_root: Some(root.into()),
+            updated_at: updated.map(Into::into),
+        }
+    }
+
+    fn brasilia_now() -> chrono::DateTime<chrono::FixedOffset> {
+        // 5 dez 2026, 23:00 em UTC-3 (= 6 dez 02:00 UTC).
+        chrono::DateTime::parse_from_rfc3339("2026-12-05T23:00:00-03:00").unwrap()
+    }
+
+    #[test]
+    fn day_buckets_follow_the_local_calendar_day_not_utc() {
+        let now = brasilia_now();
+        // 02:30 UTC de 6/12 ainda e 5/12 em Brasilia: hoje.
+        assert_eq!(day_bucket(Some("2026-12-06T02:30:00Z"), now), DayBucket::Today);
+        // 02:00 UTC de 5/12 e 23:00 de 4/12 em Brasilia: ontem.
+        assert_eq!(day_bucket(Some("2026-12-05T02:00:00Z"), now), DayBucket::Yesterday);
+        assert_eq!(day_bucket(Some("2026-12-01T12:00:00Z"), now), DayBucket::Earlier);
+        // Sem data, ou data ilegivel: sessao recem-criada, conta como hoje.
+        assert_eq!(day_bucket(None, now), DayBucket::Today);
+        assert_eq!(day_bucket(Some("lixo"), now), DayBucket::Today);
+    }
+
+    #[test]
+    fn sessions_group_by_day_then_project_newest_first_and_skip_empty_days() {
+        let sessions = vec![
+            session("a", "antiga", "C:\\p\\Alfa", Some("2026-11-20T10:00:00Z")),
+            session("b", "hoje alfa", "C:\\p\\Alfa", Some("2026-12-05T20:00:00Z")),
+            session("c", "hoje beta", "C:\\p\\Beta", Some("2026-12-05T21:00:00Z")),
+            session("d", "hoje alfa 2", "C:\\p\\Alfa", Some("2026-12-05T22:00:00Z")),
+            session("e", "nova", "C:\\p\\Beta", None),
+        ];
+        let groups = group_sessions(&sessions, "", brasilia_now());
+        assert_eq!(groups.len(), 2, "ontem nao tem sessoes e some");
+        assert_eq!(groups[0].bucket, DayBucket::Today);
+        // A sem data (e) vem primeiro; depois a mais recente.
+        let today: Vec<(&str, Vec<&str>)> = groups[0]
+            .projects
+            .iter()
+            .map(|(n, l)| (n.as_str(), l.iter().map(|s| s.session_id.as_str()).collect()))
+            .collect();
+        assert_eq!(today, vec![("Beta", vec!["e", "c"]), ("Alfa", vec!["d", "b"])]);
+        assert_eq!(groups[1].bucket, DayBucket::Earlier);
+    }
+
+    #[test]
+    fn session_search_filters_by_title_ignoring_case() {
+        let sessions = vec![
+            session("a", "Corrigir Login", "C:\\p\\Alfa", Some("2026-12-05T20:00:00Z")),
+            session("b", "outra coisa", "C:\\p\\Alfa", Some("2026-12-05T20:00:00Z")),
+        ];
+        let groups = group_sessions(&sessions, "  login ", brasilia_now());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].projects[0].1.len(), 1);
+        assert!(group_sessions(&sessions, "zzz", brasilia_now()).is_empty());
     }
 }
