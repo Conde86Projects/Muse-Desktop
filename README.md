@@ -59,12 +59,12 @@ Modos de aprovacao: **Perguntar quando nao houver regra** (`ask` -> `promptUnmat
 ## Modelo de seguranca e Computer Use (`--level` / `--level-file`)
 
 O servidor MCP embutido (`--mcp-screen`) implementa tres niveis de seguranca (`SafetyLevel`):
-1. `off` (**Off**): `tools/list` retorna lista vazia e qualquer `tools/call` retorna `isError: true` ("Computer Use desligado").
-2. `observe` (**Observar**, padrao): expoe apenas `take_screenshot` (redimensionado para no maximo 1280px de largura em JPEG); ferramentas de input (`mouse_click`, `type_text`, `key_press`) sao recusadas.
+1. `off` (**Off**): qualquer `tools/call` retorna `isError: true` ("Computer Use desligado").
+2. `observe` (**Observar**, padrao): so `take_screenshot` funciona (redimensionado para no maximo 1280px de largura em JPEG); ferramentas de input (`mouse_click`, `type_text`, `key_press`) sao recusadas.
 3. `act` (**Observar e agir**): habilita captura e input (`mouse_click`, `type_text`, `key_press`). Na UI, mudar para este nivel exige confirmacao explicita em dialogo na primeira vez da sessao.
 
 ### Troca dinamica sem reiniciar (`--level-file`)
-Quando uma sessao e iniciada com nivel diferente de `Off`, a UI registra o proprio binario em `session/start.config.mcpServers` com `--mcp-screen --level-file <caminho>`. A cada chamada `tools/list` e `tools/call`, o servidor relê esse arquivo. Quando `--level-file` esta presente, ele prevalece sobre `--level` e opera **fail-closed**: se o arquivo estiver ilegivel ou contiver texto invalido, o servidor assume `Off`. Tambem assume `Off` se o arquivo ficar mais de 10 s sem ser tocado (data de modificacao): o app faz essa batida a cada 2 s e, se morrer, a permissao fecha sozinha. Quem usa `--level-file` fora do app precisa tocar o arquivo de tempos em tempos. Cada janela usa o proprio arquivo (`computer_use_level_<pid>.txt`).
+Quando uma sessao e iniciada com nivel diferente de `Off`, a UI registra o proprio binario em `session/start.config.mcpServers` com `--mcp-screen --level-file <caminho>`. `tools/list` traz sempre as quatro ferramentas (o host le a lista uma vez, ao subir o servidor); a cada `tools/call` o servidor relê esse arquivo e confere o nivel. Quando `--level-file` esta presente, ele prevalece sobre `--level` e opera **fail-closed**: se o arquivo estiver ilegivel ou contiver texto invalido, o servidor assume `Off`. Tambem assume `Off` se o arquivo ficar mais de 10 s sem ser tocado (data de modificacao): o app faz essa batida a cada 2 s e, se morrer, a permissao fecha sozinha. Quem usa `--level-file` fora do app precisa tocar o arquivo de tempos em tempos. Cada janela usa o proprio arquivo (`computer_use_level_<pid>.txt`).
 
 ### Limites do Wayland (Linux)
 Em sessoes Wayland puras:

@@ -2600,6 +2600,12 @@ fn confirm_modal(
     }
 }
 impl eframe::App for MuseCoworkApp {
+    /// Fundo transparente: o degrade do overlay precisa dele. A janela principal e opaca e
+    /// os paineis cobrem tudo, entao nao muda nada para ela.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     /// Ao fechar, o servidor de tela nao pode ficar com permissao aberta no arquivo.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = std::fs::remove_file(&self.level_file);
@@ -2906,29 +2912,30 @@ fn reconnect_delay(retries: u32) -> Option<Duration> {
     (retries < MAX_RECONNECTS).then(|| Duration::from_secs(2u64 << retries))
 }
 
-/// Aviso de que o agente esta vendo ou controlando a tela: quatro faixas azuis nas bordas
-/// (a de cima leva o texto), sempre no topo, sem foco e deixando o mouse passar. Sao janelas
-/// opacas de proposito: janela transparente em tela cheia nao e confiavel no Windows.
+/// Aviso de que o agente esta vendo ou controlando a tela: um degrade azul suave que nasce
+/// transparente para dentro e fica mais forte na borda do monitor (a faixa de cima leva o
+/// texto). Quatro janelas finas, sempre no topo, sem foco e deixando o mouse passar. Sao
+/// estreitas de proposito: transparencia em tela cheia nao e confiavel no Windows.
 fn show_agent_overlay(ctx: &egui::Context) {
     let Some(screen) = ctx.input(|i| i.viewport().monitor_size) else {
         return;
     };
-    const EDGE: f32 = 6.0;
-    const BANNER: f32 = 26.0;
+    const DEPTH: f32 = 56.0;
+    // (nome, posicao, tamanho, lado da borda do monitor)
     let strips = [
-        ("top", egui::pos2(0.0, 0.0), egui::vec2(screen.x, BANNER)),
-        ("bottom", egui::pos2(0.0, screen.y - EDGE), egui::vec2(screen.x, EDGE)),
-        ("left", egui::pos2(0.0, BANNER), egui::vec2(EDGE, screen.y - BANNER - EDGE)),
-        ("right", egui::pos2(screen.x - EDGE, BANNER), egui::vec2(EDGE, screen.y - BANNER - EDGE)),
+        ("top", egui::pos2(0.0, 0.0), egui::vec2(screen.x, DEPTH), Edge::Top),
+        ("bottom", egui::pos2(0.0, screen.y - DEPTH), egui::vec2(screen.x, DEPTH), Edge::Bottom),
+        ("left", egui::pos2(0.0, DEPTH), egui::vec2(DEPTH, screen.y - 2.0 * DEPTH), Edge::Left),
+        ("right", egui::pos2(screen.x - DEPTH, DEPTH), egui::vec2(DEPTH, screen.y - 2.0 * DEPTH), Edge::Right),
     ];
-    // Pulsa entre dois tons de azul.
-    let pulse = 0.5 + 0.5 * (ctx.input(|i| i.time) as f32 * 3.0).sin();
-    let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * pulse) as u8;
-    let blue = egui::Color32::from_rgb(lerp(0x1d, 0x3b), lerp(0x4e, 0x82), lerp(0xd8, 0xf6));
-    for (name, pos, size) in strips {
+    // Respira devagar entre fraco e medio.
+    let pulse = 0.5 + 0.5 * (ctx.input(|i| i.time) as f32 * 2.0).sin();
+    let alpha = (70.0 + 80.0 * pulse) as u8;
+    for (name, pos, size, edge) in strips {
         let builder = egui::ViewportBuilder::default()
             .with_title("Muse usando a tela")
             .with_decorations(false)
+            .with_transparent(true)
             .with_always_on_top()
             .with_mouse_passthrough(true)
             .with_taskbar(false)
@@ -2940,23 +2947,53 @@ fn show_agent_overlay(ctx: &egui::Context) {
             egui::ViewportId::from_hash_of(("muse_agent_overlay", name)),
             builder,
             |ctx, _class| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(blue))
-                    .show(ctx, |ui| {
-                        if name == "top" {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Muse está usando a tela")
-                                        .color(egui::Color32::WHITE)
-                                        .strong(),
-                                );
-                            });
-                        }
-                    });
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    ui.painter().add(egui::Shape::mesh(edge_gradient(rect, edge, alpha)));
+                    if edge == Edge::Top {
+                        ui.painter().text(
+                            egui::pos2(rect.center().x, rect.top() + 12.0),
+                            egui::Align2::CENTER_CENTER,
+                            "Muse está usando a tela",
+                            egui::FontId::proportional(12.0),
+                            egui::Color32::from_white_alpha(230),
+                        );
+                    }
+                });
                 ctx.request_repaint();
             },
         );
     }
+}
+
+/// Lado do monitor em que a faixa do overlay fica.
+#[derive(Clone, Copy, PartialEq)]
+enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// Retangulo com degrade: azul com `alpha` na borda do monitor, transparente do lado de dentro.
+fn edge_gradient(rect: egui::Rect, edge: Edge, alpha: u8) -> egui::Mesh {
+    let outer = egui::Color32::from_rgba_unmultiplied(59, 130, 246, alpha);
+    let inner = egui::Color32::TRANSPARENT;
+    // Cantos na ordem: topo-esq, topo-dir, baixo-dir, baixo-esq.
+    let colors = match edge {
+        Edge::Top => [outer, outer, inner, inner],
+        Edge::Bottom => [inner, inner, outer, outer],
+        Edge::Left => [outer, inner, inner, outer],
+        Edge::Right => [inner, outer, outer, inner],
+    };
+    let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+    let mut mesh = egui::Mesh::default();
+    for (pos, color) in corners.into_iter().zip(colors) {
+        mesh.colored_vertex(pos, color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh
 }
 
 fn project_name(path: &str) -> String {

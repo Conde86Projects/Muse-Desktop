@@ -566,16 +566,13 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
                 "id": id,
                 "result": {}
             })),
-            "tools/list" => {
-                let level = self.current_safety_level();
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "tools": tool_definitions(level)
-                    }
-                }))
-            }
+            "tools/list" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": tool_definitions()
+                }
+            })),
             "tools/call" => {
                 let params = frame.get("params").cloned().unwrap_or(Value::Null);
                 let result = self.handle_tool_call(&params);
@@ -862,11 +859,10 @@ fn tool_error(msg: &str) -> Value {
     })
 }
 
-fn tool_definitions(level: SafetyLevel) -> Vec<Value> {
-    if level == SafetyLevel::Off {
-        return Vec::new();
-    }
-
+/// Sempre lista as quatro ferramentas: o host le a lista uma vez, ao subir o servidor, entao
+/// esconder ferramentas por nivel faria trocar o nivel no app nao valer para a sessao aberta.
+/// Quem barra e o `tools/call`, que confere o nivel a cada chamada.
+fn tool_definitions() -> Vec<Value> {
     let mut tools = vec![json!({
         "name": "take_screenshot",
         "description": "Captura a tela principal ou janela ativa, redimensionada para no maximo 1280px de largura em JPEG.",
@@ -883,10 +879,10 @@ fn tool_definitions(level: SafetyLevel) -> Vec<Value> {
         }
     })];
 
-    if level == SafetyLevel::ObserveAndAct {
+    {
         tools.push(json!({
             "name": "mouse_click",
-            "description": "Move o cursor e clica usando coordenadas no espaco da ultima screenshot.",
+            "description": "Move o cursor e clica usando coordenadas no espaco da ultima screenshot. Exige o nivel 'Observar e agir'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -904,7 +900,7 @@ fn tool_definitions(level: SafetyLevel) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "type_text",
-            "description": "Digita texto no foco atual (maximo 10000 caracteres).",
+            "description": "Digita texto no foco atual (maximo 10000 caracteres). Exige o nivel 'Observar e agir'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -916,7 +912,7 @@ fn tool_definitions(level: SafetyLevel) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "key_press",
-            "description": "Pressiona tecla ou combinacao (ex.: Enter, Escape, ctrl+c, ctrl+shift+t, alt+f4).",
+            "description": "Pressiona tecla ou combinacao (ex.: Enter, Escape, ctrl+c, ctrl+shift+t, alt+f4). Exige o nivel 'Observar e agir'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1028,12 +1024,12 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_varies_by_safety_level() {
+    fn tools_list_is_the_same_at_every_level_and_calls_enforce_it() {
         let mut off = make_server(SafetyLevel::Off, None, 800, 600);
         let r_off = off
             .handle_frame(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(r_off["result"]["tools"].as_array().unwrap().len(), 0);
+        assert_eq!(r_off["result"]["tools"].as_array().unwrap().len(), 4);
 
         let mut obs = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
         let r_obs = obs
@@ -1045,7 +1041,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(obs_names, vec!["take_screenshot"]);
+        assert_eq!(obs_names, vec!["take_screenshot", "mouse_click", "type_text", "key_press"]);
 
         let mut act = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
         let r_act = act
@@ -1194,7 +1190,16 @@ mod tests {
         let r3 = srv
             .handle_frame(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 0);
+        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 4);
+        let r4 = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "take_screenshot", "arguments": {}}
+            }))
+            .unwrap();
+        assert_eq!(r4["result"]["isError"], true);
 
         let _ = std::fs::remove_file(&tmp);
     }
