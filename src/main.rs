@@ -6,7 +6,10 @@
 //!
 //! Nota Windows: nao usamos `#![windows_subsystem = "windows"]` para que
 //! o modo `--mcp-screen` tenha stdin/stdout funcionais em release sem
-//! precisar reanexar console manualmente.
+//! precisar reanexar console manualmente. Por isso o binario e
+//! console-subsystem e, no modo GUI, o Windows abre uma janela preta de
+//! console junto do app. A GUI esconde essa janela na largada (ver
+//! `hide_console_window`); o modo MCP mantem o console e o stdio intactos.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -67,6 +70,19 @@ fn parse_args() -> Result<CliMode, String> {
     }
 }
 
+/// Esconde a janela de console do proprio processo, so no Windows e so no
+/// modo GUI. Se nao houver console, `GetConsoleWindow` devolve nulo e o
+/// `ShowWindow` nao faz nada. O console continua anexado, entao `eprintln!`
+/// segue funcionando; so a janela some da tela.
+#[cfg(windows)]
+fn hide_console_window() {
+    use windows::Win32::System::Console::GetConsoleWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    unsafe {
+        let _ = ShowWindow(GetConsoleWindow(), SW_HIDE);
+    }
+}
+
 fn main() {
     match parse_args() {
         Ok(CliMode::McpScreen(config)) => {
@@ -77,6 +93,11 @@ fn main() {
             }
         }
         Ok(CliMode::Gui) => {
+            // Esconde a janela preta de console que o Windows abre junto do
+            // app (binario console-subsystem por causa do modo MCP). Sem isso
+            // parece que o programa esta rodando com virus.
+            #[cfg(windows)]
+            hide_console_window();
             // Uma janela so: duas dividiriam sessao, config e permissao do Computer Use.
             let _lock = match muse_cowork_rs::ui::app::acquire_instance_lock() {
                 Ok(lock) => lock,
