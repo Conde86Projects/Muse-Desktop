@@ -392,9 +392,28 @@ impl InputDriver for EnigoInputDriver {
     fn mouse_click(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), ScreenError> {
         use enigo::{Button, Coordinate, Direction, Mouse};
         let mut enigo = Self::open()?;
+        // Movimento humano e preciso: desliza o cursor de onde ele esta ate
+        // o ponto, em passos, em vez de teleportar. O ultimo passo cai
+        // exatamente no alvo, sem overshoot, e ha uma pausa curta para o
+        // alvo assentar antes do clique. E isso que faz o usuario ver o
+        // mouse mexendo, em vez de so o resultado do clique.
+        let (sx, sy) = enigo.location().unwrap_or((x, y));
+        let steps = 12;
+        for i in 1..=steps {
+            let k = i as f32 / steps as f32;
+            // Ease-out leve: rapido no comeco, devagar chegando no alvo.
+            let e = 1.0 - (1.0 - k) * (1.0 - k);
+            let cx = sx + ((x - sx) as f32 * e) as i32;
+            let cy = sy + ((y - sy) as f32 * e) as i32;
+            enigo
+                .move_mouse(cx, cy, Coordinate::Abs)
+                .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         enigo
             .move_mouse(x, y, Coordinate::Abs)
             .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+        std::thread::sleep(std::time::Duration::from_millis(80));
         let btn = match button {
             MouseButton::Left => Button::Left,
             MouseButton::Right => Button::Right,
@@ -409,9 +428,17 @@ impl InputDriver for EnigoInputDriver {
     fn type_text(&mut self, text: &str) -> Result<(), ScreenError> {
         use enigo::Keyboard;
         let mut enigo = Self::open()?;
-        enigo
-            .text(text)
-            .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+        // Digitacao humana e precisa: letra por letra, com um atraso curto,
+        // em vez de jogar o texto inteiro de uma vez. O usuario ve o texto
+        // aparecendo e o campo tem tempo de acompanhar cada tecla. Textos
+        // muito longos digitam mais rapido para nao travar o teste.
+        let delay_ms = if text.chars().count() > 300 { 5 } else { 30 };
+        for ch in text.chars() {
+            enigo
+                .text(&ch.to_string())
+                .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
         Ok(())
     }
 
@@ -904,7 +931,7 @@ fn tool_definitions() -> Vec<Value> {
     {
         tools.push(json!({
             "name": "mouse_click",
-            "description": "Move o cursor e clica usando coordenadas no espaco da ultima screenshot. Exige o nivel 'Observar e agir'.",
+            "description": "Desliza o cursor de forma visivel ate o ponto e clica, usando coordenadas no espaco da ultima screenshot. Prefira clicar com o mouse a abrir coisas pelo teclado, para o usuario ver o cursor mexendo. Exige o nivel 'Observar e agir'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -922,7 +949,7 @@ fn tool_definitions() -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "type_text",
-            "description": "Digita texto no foco atual (maximo 10000 caracteres). Exige o nivel 'Observar e agir'.",
+            "description": "Digita texto no foco atual, letra por letra, como uma pessoa (maximo 10000 caracteres). Exige o nivel 'Observar e agir'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

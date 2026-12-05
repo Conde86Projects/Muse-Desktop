@@ -42,9 +42,11 @@ const ARROW: [(f32, f32); 7] =
     [(0.0, 0.0), (0.0, 17.0), (4.5, 13.0), (7.5, 20.0), (10.0, 19.0), (7.0, 12.5), (13.0, 12.5)];
 const ARROW_SCALE: f32 = 3.0;
 /// Tempo (s) do glide ate o novo ponto, do anel e total do ponteiro na tela.
+/// O ponteiro fica 3 s na tela depois do clique para dar tempo de ver onde
+/// o agente clicou, importante nos testes precisos do Molaris e do uStudio.
 pub(crate) const GLIDE_S: f32 = 0.30;
 const RING_S: f32 = 0.9;
-pub(crate) const TOTAL_S: f32 = 1.7;
+pub(crate) const TOTAL_S: f32 = 3.0;
 
 pub(crate) fn ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
