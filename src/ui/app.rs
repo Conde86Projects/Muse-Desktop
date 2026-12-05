@@ -559,8 +559,104 @@ impl ChatState {
     }
 }
 
+/// Uma linha do catalogo de modelos do host (`model/list`).
+#[derive(Debug, Clone, PartialEq)]
+struct ModelChoice {
+    model_id: String,
+    label: String,
+    provider_id: Option<String>,
+    profile_id: Option<String>,
+    active: bool,
+}
+
+/// Le `models[]` de `model/list`; linhas sem `modelId` sao ignoradas.
+fn parse_models(res: &Value) -> Vec<ModelChoice> {
+    let text = |m: &Value, keys: &[&str]| {
+        keys.iter()
+            .filter_map(|k| m.get(*k).and_then(Value::as_str))
+            .find(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    res.get("models")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|m| {
+                    let model_id = text(m, &["modelId", "model_id", "id"])?;
+                    Some(ModelChoice {
+                        label: text(m, &["displayLabel", "display_label", "label"])
+                            .unwrap_or_else(|| model_id.clone()),
+                        provider_id: text(m, &["providerId", "provider_id"]),
+                        profile_id: text(m, &["profileId", "profile_id"]),
+                        active: m.get("isActive").and_then(Value::as_bool).unwrap_or(false),
+                        model_id,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Anexo do campo de mensagem: imagem vai como parte `image` do turno; outros arquivos
+/// viram uma linha com o caminho, porque o host so aceita texto, imagem e skill.
+#[derive(Debug, Clone)]
+struct Attachment {
+    name: String,
+    kind: AttachKind,
+}
+
+#[derive(Debug, Clone)]
+enum AttachKind {
+    Image { media_type: String, base64: String },
+    Path(String),
+}
+
+fn load_attachment(path: &Path) -> Result<Attachment, String> {
+    use base64::Engine;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("arquivo")
+        .to_string();
+    let media_type = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    };
+    let Some(media_type) = media_type else {
+        return Ok(Attachment { name, kind: AttachKind::Path(path.display().to_string()) });
+    };
+    let bytes = std::fs::read(path).map_err(|e| format!("Não li {name}: {e}"))?;
+    if bytes.is_empty() || bytes.len() > crate::protocol::muse_rpc::MAX_TURN_IMAGE_BYTES {
+        return Err(format!("{name}: a imagem precisa ter até 5 MB."));
+    }
+    Ok(Attachment {
+        name,
+        kind: AttachKind::Image {
+            media_type: media_type.to_string(),
+            base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        },
+    })
+}
+
 /// Mensagens retornadas das tarefas tokio assincronas para a thread da UI.
 enum AsyncMsg {
+    ModelsLoaded {
+        session_id: String,
+        result: Result<Vec<ModelChoice>, String>,
+    },
+    ModelSet {
+        session_id: String,
+        model_id: String,
+        result: Result<(), String>,
+    },
     HostConnected {
         workspace: String,
         host: Arc<MuseHost>,
@@ -623,6 +719,9 @@ pub struct MuseCoworkApp {
     pending_act_dialog: bool,
     settings_open: bool,
     pending_kill_dialog: bool,
+    models: Vec<ModelChoice>,
+    models_for: Option<String>,
+    attachments: Vec<Attachment>,
 
     selected_project: Option<String>,
     new_project_input: String,
@@ -664,6 +763,9 @@ impl MuseCoworkApp {
             pending_act_dialog: false,
             settings_open: false,
             pending_kill_dialog: false,
+            models: Vec::new(),
+            models_for: None,
+            attachments: Vec::new(),
             selected_project,
             new_project_input: String::new(),
             isolate_worktree: false,
@@ -688,6 +790,30 @@ impl MuseCoworkApp {
     fn drain_async_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                AsyncMsg::ModelsLoaded { session_id, result } => {
+                    if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                        match result {
+                            Ok(models) => self.models = models,
+                            Err(e) => {
+                                self.models.clear();
+                                self.status_line = format!("Não consegui listar os modelos: {e}");
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::ModelSet { session_id, model_id, result } => match result {
+                    Ok(()) => {
+                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            for m in &mut self.models {
+                                m.active = m.model_id == model_id;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.banner_error = Some(format!("Não troquei o modelo: {e}"));
+                        self.models_for = None; // recarrega o estado real do host
+                    }
+                },
                 AsyncMsg::HostConnected {
                     workspace,
                     host,
@@ -702,6 +828,8 @@ impl MuseCoworkApp {
                     self.host_workspace = Some(workspace);
                     self.poller = Some(poller);
                     self.sessions = sessions;
+                    self.models.clear();
+                    self.models_for = None;
                     self.banner_error = None;
                     // Uma sessao do host anterior nao vale neste host.
                     let still_valid = self.active_session_id.as_ref().is_some_and(|id| {
@@ -731,6 +859,8 @@ impl MuseCoworkApp {
                     self.host = None;
                     self.poller = None;
                     self.host_workspace = None;
+                    self.models.clear();
+                    self.models_for = None;
                     self.chat.running_sessions.clear();
                     self.chat.pending_starts.clear();
                     self.chat.stopping_sessions.clear();
@@ -1049,14 +1179,32 @@ impl MuseCoworkApp {
         };
         let moved_root = self.session_moved_roots.get(&session_id).cloned();
         self.composer_text.clear();
-        self.chat.push_user_message(&session_id, text.clone());
+        // Imagens viram partes do turno; outros arquivos entram como linhas de caminho no texto.
+        let attachments = std::mem::take(&mut self.attachments);
+        let mut text = text;
+        let mut images: Vec<(String, String)> = Vec::new();
+        for a in &attachments {
+            match &a.kind {
+                AttachKind::Image { media_type, base64 } => {
+                    images.push((media_type.clone(), base64.clone()));
+                }
+                AttachKind::Path(p) => text.push_str(&format!("\n[arquivo anexado: {p}]")),
+            }
+        }
+        let shown = if attachments.is_empty() {
+            text.clone()
+        } else {
+            let names: Vec<&str> = attachments.iter().map(|a| a.name.as_str()).collect();
+            format!("{}\n[anexos: {}]", text.lines().next().unwrap_or(""), names.join(", "))
+        };
+        self.chat.push_user_message(&session_id, shown);
         // Marca como rodando ja: o Parar funciona antes do primeiro poll drenar turn/started.
         let send_id = self.chat.start_begin(&session_id);
 
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             match host
-                .send_input(&session_id, &text, moved_root.as_deref())
+                .send_input(&session_id, &text, &images, moved_root.as_deref())
                 .await
             {
                 Ok(_) => {
@@ -1075,6 +1223,79 @@ impl MuseCoworkApp {
             }
         });
         self.kick_poll();
+    }
+
+    /// Busca o catalogo de modelos quando a sessao ativa muda (uma vez por sessao).
+    fn refresh_models(&mut self) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        if self.models_for.as_deref() == Some(sid.as_str()) {
+            return;
+        }
+        let Some(host) = self.host.clone().filter(|h| h.is_alive()) else {
+            return;
+        };
+        self.models_for = Some(sid.clone());
+        self.models.clear();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = host
+                .request("model/list", json!({ "sessionId": sid }))
+                .await
+                .map(|v| parse_models(&v));
+            let _ = tx.send(AsyncMsg::ModelsLoaded { session_id: sid, result });
+        });
+    }
+
+    fn pick_model(&mut self, choice: ModelChoice) {
+        let (Some(host), Some(sid)) = (self.host.clone(), self.active_session_id.clone()) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let mut model = json!({ "modelId": choice.model_id });
+            if let Some(p) = &choice.provider_id {
+                model["providerId"] = json!(p);
+            }
+            if let Some(p) = &choice.profile_id {
+                model["profileId"] = json!(p);
+            }
+            let result = host
+                .request(
+                    "session/setModel",
+                    json!({
+                        "commandId": crate::protocol::muse_rpc::new_command_id(),
+                        "sessionId": sid,
+                        "model": model,
+                    }),
+                )
+                .await
+                .map(|_| ());
+            let _ = tx.send(AsyncMsg::ModelSet { session_id: sid, model_id: choice.model_id, result });
+        });
+    }
+
+    /// Abre o seletor de arquivos do sistema e junta os escolhidos aos anexos (maximo de 7).
+    fn pick_attachments(&mut self) {
+        let Some(paths) = rfd::FileDialog::new()
+            .set_title("Anexar arquivos")
+            .add_filter("Imagens", &["png", "jpg", "jpeg", "gif", "webp"])
+            .add_filter("Todos os arquivos", &["*"])
+            .pick_files()
+        else {
+            return;
+        };
+        for path in paths {
+            if self.attachments.len() >= crate::protocol::muse_rpc::MAX_TURN_IMAGES {
+                self.banner_error = Some("Máximo de 7 anexos por mensagem.".to_string());
+                break;
+            }
+            match load_attachment(&path) {
+                Ok(a) => self.attachments.push(a),
+                Err(e) => self.banner_error = Some(e),
+            }
+        }
     }
 
     /// Retoma a sessao no host e carrega o historico (so se o chat local estiver vazio).
@@ -1465,15 +1686,22 @@ impl MuseCoworkApp {
     }
 
     fn render_center(&mut self, ctx: &egui::Context) {
-        // Coluna central de largura fixa, como nos apps de chat: sobra vira margem.
-        let side = ((ctx.available_rect().width() - CONTENT_MAX_W) / 2.0).clamp(24.0, 400.0);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(bg_root())
-                    .inner_margin(egui::Margin { left: side as i8, right: side as i8, top: 20, bottom: 16 }),
+                    .inner_margin(egui::Margin { left: 24, right: 24, top: 20, bottom: 16 }),
             )
             .show(ctx, |ui| {
+                // Coluna central de largura fixa, como nos apps de chat. Nao da para usar a
+                // margem do Frame: ela e i8 e satura em 127 px.
+                let (offset, width) = content_column(ui.available_width());
+                let rect = ui.available_rect_before_wrap();
+                let column = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + offset, rect.top()),
+                    egui::vec2(width, rect.height()),
+                );
+                let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(column));
                 if let Some(err) = self.banner_error.clone() {
                     egui::Frame::new()
                         .fill(danger_tint())
@@ -1689,13 +1917,31 @@ impl MuseCoworkApp {
                     .as_ref()
                     .is_some_and(|sid| self.chat.stopping_sessions.contains(sid));
                 let send_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                let mut chosen_model: Option<ModelChoice> = None;
+                let mut remove_attachment: Option<usize> = None;
+                let mut want_attach = false;
 
                 egui::Frame::new()
                     .fill(bg_elevated())
                     .stroke(egui::Stroke::new(1.0_f32, border_control()))
                     .corner_radius(14.0)
-                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .inner_margin(egui::Margin::symmetric(16, 12))
                     .show(ui, |ui| {
+                        if !self.attachments.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                for (i, a) in self.attachments.iter().enumerate() {
+                                    let label = format!("{}  ×", a.name);
+                                    if ui
+                                        .add(egui::Button::new(egui::RichText::new(label).small()))
+                                        .on_hover_text("Remover anexo")
+                                        .clicked()
+                                    {
+                                        remove_attachment = Some(i);
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
                         let edit = ui.add_enabled(
                             has_session,
                             egui::TextEdit::multiline(&mut self.composer_text)
@@ -1715,9 +1961,17 @@ impl MuseCoworkApp {
                         }
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(&self.status_line).small().color(text_muted()),
-                            );
+                            // Esquerda: anexar imagem ou documento.
+                            let attach = ui
+                                .add_enabled(
+                                    has_session && !running,
+                                    egui::Button::new("Anexar").min_size(egui::vec2(72.0, 30.0)),
+                                )
+                                .on_hover_text("Anexar imagem ou documento");
+                            if attach.clicked() {
+                                want_attach = true;
+                            }
+                            // Direita: enviar (ou parar) e, a esquerda dele, o modelo.
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if running {
                                     let label = if stopping { "Parando..." } else { "Parar (Esc)" };
@@ -1742,9 +1996,43 @@ impl MuseCoworkApp {
                                 {
                                     self.send_composer();
                                 }
+                                let current = self
+                                    .models
+                                    .iter()
+                                    .find(|m| m.active)
+                                    .map(|m| m.label.clone())
+                                    .unwrap_or_else(|| "Modelo".to_string());
+                                ui.add_enabled_ui(has_session && !running && !self.models.is_empty(), |ui| {
+                                    egui::ComboBox::from_id_salt("model_combo")
+                                        .selected_text(current)
+                                        .width(170.0)
+                                        .show_ui(ui, |ui| {
+                                            for m in &self.models {
+                                                if ui.selectable_label(m.active, &m.label).clicked()
+                                                    && !m.active
+                                                {
+                                                    chosen_model = Some(m.clone());
+                                                }
+                                            }
+                                        });
+                                });
                             });
                         });
                     });
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new(&self.status_line).small().color(text_muted()));
+                });
+
+                if let Some(i) = remove_attachment {
+                    self.attachments.remove(i);
+                }
+                if want_attach {
+                    self.pick_attachments();
+                }
+                if let Some(m) = chosen_model {
+                    self.pick_model(m);
+                }
             });
     }
     fn render_approval_cards(&mut self, ui: &mut egui::Ui, active_sid: &str) {
@@ -2008,6 +2296,7 @@ impl eframe::App for MuseCoworkApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_async_messages();
+        let settings_was_open = self.settings_open;
 
         // Atalho global Esc -> turn/interrupt
         // Com Configuracoes aberta, Esc a fecha em vez de interromper o turno.
@@ -2030,7 +2319,13 @@ impl eframe::App for MuseCoworkApp {
         }
         ctx.request_repaint_after(interval);
 
+        self.refresh_models();
         self.render_settings(ctx);
+        // Fechar Configuracoes (Esc ou X) com um campo em edicao nao dispara lost_focus:
+        // grava aqui para o caminho do muse nao se perder.
+        if settings_was_open && !self.settings_open {
+            save_config(&self.config);
+        }
         self.render_sidebar(ctx);
         self.render_center(ctx);
         self.render_act_confirmation_dialog(ctx);
@@ -2040,12 +2335,19 @@ impl eframe::App for MuseCoworkApp {
 
 /// Nomes para o usuario; os valores do protocolo (ask/workspace/yolo) ficam por baixo.
 fn approval_label(mode: &str) -> &str {
+    // ask -> promptUnmatched, workspace -> onRequest, yolo -> allowAll (SPEC.md do repo de referencia).
     match mode {
-        "ask" => "Perguntar sempre",
-        "workspace" => "Automático na pasta do projeto",
+        "ask" => "Perguntar quando não houver regra",
+        "workspace" => "Quando o agente pedir",
         "yolo" => "Sem perguntas",
         other => other,
     }
+}
+
+/// (deslocamento, largura) da coluna de conteudo centrada dentro de `avail` pixels.
+fn content_column(avail: f32) -> (f32, f32) {
+    let width = avail.min(CONTENT_MAX_W);
+    ((avail - width) / 2.0, width)
 }
 
 fn section_label(ui: &mut egui::Ui, text: &str) {
@@ -2125,6 +2427,61 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_models_reads_catalog_and_skips_rows_without_id() {
+        let res = json!({"models":[
+            {"modelId":"gemini-2.0-flash","displayLabel":"Gemini 2.0 Flash","providerId":"google","isActive":true},
+            {"id":"legacy"},
+            {"displayLabel":"sem id"},
+            {"modelId":"  "}]});
+        let m = parse_models(&res);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].label, "Gemini 2.0 Flash");
+        assert_eq!(m[0].provider_id.as_deref(), Some("google"));
+        assert!(m[0].active);
+        assert_eq!(m[1].label, "legacy");
+        assert!(parse_models(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn load_attachment_sends_images_inline_and_other_files_by_path() {
+        let dir = std::env::temp_dir().join(format!("muse-att-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("a.PNG");
+        std::fs::write(&png, [1u8, 2, 3]).unwrap();
+        let doc = dir.join("nota.pdf");
+        std::fs::write(&doc, b"x").unwrap();
+        match load_attachment(&png).unwrap().kind {
+            AttachKind::Image { media_type, base64 } => {
+                assert_eq!(media_type, "image/png");
+                assert_eq!(base64, "AQID");
+            }
+            other => panic!("esperava imagem, veio {other:?}"),
+        }
+        assert!(matches!(load_attachment(&doc).unwrap().kind, AttachKind::Path(_)));
+        let empty = dir.join("vazio.png");
+        std::fs::write(&empty, []).unwrap();
+        assert!(load_attachment(&empty).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_column_is_centered_and_capped() {
+        // 1020 px de painel: a coluna fica em CONTENT_MAX_W (a margem i8 antiga dava ~770).
+        let (offset, width) = content_column(1020.0);
+        assert_eq!(width, CONTENT_MAX_W);
+        assert_eq!(offset, (1020.0 - CONTENT_MAX_W) / 2.0);
+        // Painel estreito: usa tudo, sem deslocamento.
+        assert_eq!(content_column(400.0), (0.0, 400.0));
+    }
+
+    #[test]
+    fn every_approval_mode_has_a_friendly_label() {
+        for mode in ["ask", "workspace", "yolo"] {
+            assert_ne!(approval_label(mode), mode);
+        }
+    }
 
     #[test]
     fn approval_update_without_choices_keeps_buttons() {

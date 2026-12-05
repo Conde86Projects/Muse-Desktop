@@ -790,6 +790,19 @@ pub struct PendingApproval {
     pub tool_name: String,
 }
 
+/// Partes de `turn/start.input`: o texto e ate 7 imagens (`mediaType` + `base64Data`).
+/// O host so aceita `text`, `image` e `skill`; arquivos comuns nao tem parte propria.
+pub const MAX_TURN_IMAGES: usize = 7;
+pub const MAX_TURN_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+fn turn_input_parts(text: &str, images: &[(String, String)]) -> Value {
+    let mut parts = vec![json!({"type": "text", "text": text})];
+    for (media_type, base64_data) in images.iter().take(MAX_TURN_IMAGES) {
+        parts.push(json!({"type": "image", "mediaType": media_type, "base64Data": base64_data}));
+    }
+    Value::Array(parts)
+}
+
 /// Metadados de sessao retornados por `session/start` ou `session/list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -1127,6 +1140,7 @@ impl MuseHost {
         &self,
         session_id: &str,
         text: &str,
+        images: &[(String, String)],
         moved_workspace_root: Option<&str>,
     ) -> Result<Value, String> {
         let session_id = require_non_empty(session_id, "sessionId")?;
@@ -1134,7 +1148,7 @@ impl MuseHost {
         let mut params = json!({
             "commandId": new_command_id(),
             "sessionId": session_id,
-            "input": [{"type": "text", "text": text}],
+            "input": turn_input_parts(text, images),
         });
         if let Some(root) = moved_workspace_root.filter(|r| !r.trim().is_empty()) {
             params["workspaceRoots"] = json!([root]);
@@ -1812,6 +1826,19 @@ fn extract_approval_summary(params: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_input_parts_has_text_then_images_capped() {
+        let imgs: Vec<(String, String)> =
+            (0..10).map(|i| ("image/png".to_string(), format!("AQID{i}"))).collect();
+        let parts = turn_input_parts("oi", &imgs);
+        let arr = parts.as_array().unwrap();
+        assert_eq!(arr[0]["type"], "text");
+        assert_eq!(arr[1]["type"], "image");
+        assert_eq!(arr[1]["mediaType"], "image/png");
+        assert_eq!(arr.len(), 1 + MAX_TURN_IMAGES);
+    }
+
     use std::sync::atomic::AtomicBool;
 
     struct TestChild {
