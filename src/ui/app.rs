@@ -611,6 +611,41 @@ enum AttachKind {
     Path(String),
 }
 
+/// Busca o catalogo de modelos quando a sessao ativa mudou, e tenta de novo depois de uma
+/// falha so quando o prazo do `retry_at` passar (evita repetir a cada quadro).
+fn should_fetch_models(
+    models_for: Option<&str>,
+    active: &str,
+    retry_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    models_for != Some(active) && retry_at.is_none_or(|t| now >= t)
+}
+
+/// Rascunho do campo de mensagem por sessao: troca de sessao guarda o atual e carrega o outro.
+type Drafts = HashMap<String, (String, Vec<Attachment>)>;
+
+fn swap_draft(
+    drafts: &mut Drafts,
+    from: Option<&str>,
+    to: Option<&str>,
+    composer: &mut String,
+    attachments: &mut Vec<Attachment>,
+) {
+    if let Some(from) = from {
+        let current = (std::mem::take(composer), std::mem::take(attachments));
+        if current.0.is_empty() && current.1.is_empty() {
+            drafts.remove(from);
+        } else {
+            drafts.insert(from.to_string(), current);
+        }
+    }
+    if let Some((text, atts)) = to.and_then(|t| drafts.remove(t)) {
+        *composer = text;
+        *attachments = atts;
+    }
+}
+
 /// O que o usuario enviou, guardado ate o host confirmar o turno: se o envio falhar,
 /// volta para o campo de mensagem em vez de se perder.
 struct SentDraft {
@@ -676,6 +711,7 @@ fn load_attachment(path: &Path) -> Result<Attachment, String> {
 
 /// Mensagens retornadas das tarefas tokio assincronas para a thread da UI.
 enum AsyncMsg {
+    AttachmentsLoaded(Vec<Result<Attachment, String>>),
     ModelsLoaded {
         session_id: String,
         result: Result<Vec<ModelChoice>, String>,
@@ -751,6 +787,10 @@ pub struct MuseCoworkApp {
     models_for: Option<String>,
     attachments: Vec<Attachment>,
     sent_drafts: HashMap<u64, SentDraft>,
+    drafts: Drafts,
+    draft_for: Option<String>,
+    models_retry_at: Option<Instant>,
+    picking_files: bool,
 
     selected_project: Option<String>,
     new_project_input: String,
@@ -796,6 +836,10 @@ impl MuseCoworkApp {
             models_for: None,
             attachments: Vec::new(),
             sent_drafts: HashMap::new(),
+            drafts: HashMap::new(),
+            draft_for: None,
+            models_retry_at: None,
+            picking_files: false,
             selected_project,
             new_project_input: String::new(),
             isolate_worktree: false,
@@ -820,13 +864,32 @@ impl MuseCoworkApp {
     fn drain_async_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                AsyncMsg::AttachmentsLoaded(items) => {
+                    self.picking_files = false;
+                    for item in items {
+                        if self.attachments.len() >= crate::protocol::muse_rpc::MAX_TURN_IMAGES {
+                            self.banner_error = Some("Máximo de 7 anexos por mensagem.".to_string());
+                            break;
+                        }
+                        match item {
+                            Ok(a) => self.attachments.push(a),
+                            Err(e) => self.banner_error = Some(e),
+                        }
+                    }
+                }
                 AsyncMsg::ModelsLoaded { session_id, result } => {
                     if self.active_session_id.as_deref() == Some(session_id.as_str()) {
                         match result {
-                            Ok(models) => self.models = models,
+                            Ok(models) => {
+                                self.models = models;
+                                self.models_retry_at = None;
+                            }
                             Err(e) => {
                                 self.models.clear();
                                 self.status_line = format!("Não consegui listar os modelos: {e}");
+                                // Tenta de novo em 3 s: uma falha logo apos conectar e comum.
+                                self.models_for = None;
+                                self.models_retry_at = Some(Instant::now() + Duration::from_secs(3));
                             }
                         }
                     }
@@ -1269,7 +1332,7 @@ impl MuseCoworkApp {
         let Some(sid) = self.active_session_id.clone() else {
             return;
         };
-        if self.models_for.as_deref() == Some(sid.as_str()) {
+        if !should_fetch_models(self.models_for.as_deref(), &sid, self.models_retry_at, Instant::now()) {
             return;
         }
         let Some(host) = self.host.clone().filter(|h| h.is_alive()) else {
@@ -1315,28 +1378,26 @@ impl MuseCoworkApp {
         });
     }
 
-    /// Abre o seletor de arquivos do sistema e junta os escolhidos aos anexos (maximo de 7).
+    /// Abre o seletor de arquivos do sistema sem travar a janela; os escolhidos chegam em
+    /// `AttachmentsLoaded` (maximo de 7 anexos).
     fn pick_attachments(&mut self) {
-        let Some(paths) = rfd::FileDialog::new()
-            .set_title("Anexar arquivos")
-            .add_filter("Imagens", &["png", "jpg", "jpeg", "gif", "webp"])
-            .add_filter("Todos os arquivos", &["*"])
-            .pick_files()
-        else {
+        if self.picking_files {
             return;
-        };
-        for path in paths {
-            if self.attachments.len() >= crate::protocol::muse_rpc::MAX_TURN_IMAGES {
-                self.banner_error = Some("Máximo de 7 anexos por mensagem.".to_string());
-                break;
-            }
-            match load_attachment(&path) {
-                Ok(a) => self.attachments.push(a),
-                Err(e) => self.banner_error = Some(e),
-            }
         }
+        self.picking_files = true;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("Anexar arquivos")
+                .add_filter("Imagens", &["png", "jpg", "jpeg", "gif", "webp"])
+                .add_filter("Todos os arquivos", &["*"])
+                .pick_files()
+                .await
+                .unwrap_or_default();
+            let loaded = picked.iter().map(|h| load_attachment(h.path())).collect();
+            let _ = tx.send(AsyncMsg::AttachmentsLoaded(loaded));
+        });
     }
-
     /// Retoma a sessao no host e carrega o historico (so se o chat local estiver vazio).
     fn load_session(&mut self, session_id: String) {
         let Some(host) = self.host.clone() else {
@@ -2003,7 +2064,7 @@ impl MuseCoworkApp {
                             // Esquerda: anexar imagem ou documento.
                             let attach = ui
                                 .add_enabled(
-                                    has_session && !running,
+                                    has_session && !running && !self.picking_files,
                                     egui::Button::new("Anexar").min_size(egui::vec2(72.0, 30.0)),
                                 )
                                 .on_hover_text("Anexar imagem ou documento");
@@ -2245,39 +2306,19 @@ impl MuseCoworkApp {
         if !self.pending_kill_dialog {
             return;
         }
-        let modal = egui::Modal::new(egui::Id::new("kill_confirmation")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.heading("Encerrar host?");
-            ui.add_space(8.0);
-            ui.label("Há sessões em andamento. Encerrar o host interrompe os turnos em curso e descarta a saída que ainda não chegou.");
-            ui.add_space(12.0);
-            let mut decision: Option<bool> = None;
-            ui.horizontal(|ui| {
-                let cancel = ui.button("Cancelar");
-                if ui.memory(|m| m.focused().is_none()) {
-                    cancel.request_focus();
-                }
-                if cancel.clicked() {
-                    decision = Some(false);
-                }
-                let confirm = egui::Button::new(
-                    egui::RichText::new("Encerrar host").color(bg_root()).strong(),
-                )
-                .fill(danger_red());
-                if ui.add(confirm).clicked() {
-                    decision = Some(true);
-                }
-            });
-            decision
-        });
-        match modal.inner {
-            Some(true) => {
-                self.pending_kill_dialog = false;
+        let decision = confirm_modal(
+            ctx,
+            "kill_confirmation",
+            "Encerrar host?",
+            "Há sessões em andamento. Encerrar o host interrompe os turnos em curso e descarta a saída que ainda não chegou.",
+            "Encerrar host",
+            danger_red(),
+        );
+        if let Some(confirmed) = decision {
+            self.pending_kill_dialog = false;
+            if confirmed {
                 self.kill_host();
             }
-            Some(false) => self.pending_kill_dialog = false,
-            None if modal.should_close() => self.pending_kill_dialog = false,
-            None => {}
         }
     }
 
@@ -2285,48 +2326,65 @@ impl MuseCoworkApp {
         if !self.pending_act_dialog {
             return;
         }
-        // Modal: bloqueia o resto da janela; Esc ou clique fora cancelam.
-        let modal = egui::Modal::new(egui::Id::new("act_confirmation")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.heading("Confirmar modo Observar e Agir");
-            ui.add_space(8.0);
-            ui.label(
-                "O modo 'Observar e agir' permite que o agente controle mouse e teclado na sua tela via servidor MCP.",
-            );
-            ui.add_space(12.0);
-            let mut decision: Option<bool> = None;
-            ui.horizontal(|ui| {
-                // O foco inicial fica no botao seguro.
-                let cancel = ui.button("Cancelar");
-                if ui.memory(|m| m.focused().is_none()) {
-                    cancel.request_focus();
-                }
-                if cancel.clicked() {
-                    decision = Some(false);
-                }
-                let confirm = egui::Button::new(
-                    egui::RichText::new("Confirmar e ativar").color(bg_root()).strong(),
-                )
-                .fill(warn_amber());
-                if ui.add(confirm).clicked() {
-                    decision = Some(true);
-                }
-            });
-            decision
-        });
-        match modal.inner {
-            Some(true) => {
+        let decision = confirm_modal(
+            ctx,
+            "act_confirmation",
+            "Confirmar modo Observar e Agir",
+            "O modo 'Observar e agir' permite que o agente controle mouse e teclado na sua tela via servidor MCP.",
+            "Confirmar e ativar",
+            warn_amber(),
+        );
+        if let Some(confirmed) = decision {
+            self.pending_act_dialog = false;
+            if confirmed {
                 self.act_confirmed_this_session = true;
-                self.pending_act_dialog = false;
                 self.apply_computer_use_level(SafetyLevel::ObserveAndAct);
             }
-            Some(false) => self.pending_act_dialog = false,
-            None if modal.should_close() => self.pending_act_dialog = false,
-            None => {}
         }
     }
 }
 
+/// Modal de confirmacao: bloqueia o resto da janela, o foco inicial fica em Cancelar.
+/// `Some(true)` confirmou; `Some(false)` cancelou ou fechou (Esc, clique fora); `None` segue aberto.
+fn confirm_modal(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    body: &str,
+    confirm_label: &str,
+    confirm_fill: egui::Color32,
+) -> Option<bool> {
+    let modal = egui::Modal::new(egui::Id::new(id)).show(ctx, |ui| {
+        ui.set_width(380.0);
+        ui.heading(title);
+        ui.add_space(8.0);
+        ui.label(body);
+        ui.add_space(12.0);
+        let mut decision: Option<bool> = None;
+        ui.horizontal(|ui| {
+            let cancel = ui.button("Cancelar");
+            if ui.memory(|m| m.focused().is_none()) {
+                cancel.request_focus();
+            }
+            if cancel.clicked() {
+                decision = Some(false);
+            }
+            let confirm = egui::Button::new(
+                egui::RichText::new(confirm_label).color(bg_root()).strong(),
+            )
+            .fill(confirm_fill);
+            if ui.add(confirm).clicked() {
+                decision = Some(true);
+            }
+        });
+        decision
+    });
+    match modal.inner {
+        Some(d) => Some(d),
+        None if modal.should_close() => Some(false),
+        None => None,
+    }
+}
 impl eframe::App for MuseCoworkApp {
     /// Ao fechar, o servidor de tela nao pode ficar com permissao aberta no arquivo.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2358,6 +2416,10 @@ impl eframe::App for MuseCoworkApp {
         }
         ctx.request_repaint_after(interval);
 
+        if self.active_session_id != self.draft_for {
+            swap_draft(&mut self.drafts, self.draft_for.as_deref(), self.active_session_id.as_deref(), &mut self.composer_text, &mut self.attachments);
+            self.draft_for = self.active_session_id.clone();
+        }
         self.refresh_models();
         self.render_settings(ctx);
         // Fechar Configuracoes (Esc ou X) com um campo em edicao nao dispara lost_focus:
@@ -2505,6 +2567,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn models_are_refetched_after_a_failure_only_once_the_retry_time_passes() {
+        let now = Instant::now();
+        // Sessao nova: busca.
+        assert!(should_fetch_models(None, "s1", None, now));
+        // Ja buscada: nao repete.
+        assert!(!should_fetch_models(Some("s1"), "s1", None, now));
+        // Falhou (models_for voltou a None): espera o prazo.
+        let retry = now + Duration::from_secs(3);
+        assert!(!should_fetch_models(None, "s1", Some(retry), now));
+        assert!(should_fetch_models(None, "s1", Some(retry), retry));
+        // Outra sessao ativa: busca mesmo assim se nao ha prazo pendente.
+        assert!(should_fetch_models(Some("s1"), "s2", None, now));
+    }
+
+    #[test]
+    fn drafts_follow_their_own_session() {
+        let att = || Attachment { name: "a.png".into(), kind: AttachKind::Path("a.png".into()) };
+        let mut drafts = Drafts::new();
+        let (mut text, mut atts) = ("rascunho A".to_string(), vec![att()]);
+        // A -> B: o rascunho de A fica guardado e o campo de B comeca vazio.
+        swap_draft(&mut drafts, Some("A"), Some("B"), &mut text, &mut atts);
+        assert!(text.is_empty() && atts.is_empty());
+        // B -> A: volta com o texto e o anexo.
+        swap_draft(&mut drafts, Some("B"), Some("A"), &mut text, &mut atts);
+        assert_eq!((text.as_str(), atts.len()), ("rascunho A", 1));
+        // Campo vazio nao deixa lixo no mapa.
+        text.clear();
+        atts.clear();
+        swap_draft(&mut drafts, Some("A"), Some("B"), &mut text, &mut atts);
+        assert!(drafts.is_empty());
+    }
     #[test]
     fn user_bubble_keeps_every_line_and_lists_attachments() {
         assert_eq!(user_bubble_text("a\nb", &[]), "a\nb");
