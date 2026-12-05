@@ -657,6 +657,8 @@ pub struct EventBuffer {
     capacity: usize,
     head: u64,
     events: VecDeque<DrainedEvent>,
+    /// `turnId` do turno rodando em cada sessao: o host exige esse id em `turn/interrupt`.
+    active_turns: HashMap<String, String>,
 }
 
 impl Default for EventBuffer {
@@ -671,7 +673,23 @@ impl EventBuffer {
             capacity: capacity.max(1),
             head: 0,
             events: VecDeque::with_capacity(capacity.min(EVENT_BUFFER_CAPACITY)),
+            active_turns: HashMap::new(),
         }
+    }
+
+    pub fn turn_started(&mut self, session: &str, turn_id: &str) {
+        self.active_turns.insert(session.to_string(), turn_id.to_string());
+    }
+
+    /// Fim de turno. Um terminal atrasado de outro turno nao apaga o turno atual.
+    pub fn turn_ended(&mut self, session: &str, turn_id: Option<&str>) {
+        if turn_id.is_none_or(|t| self.active_turns.get(session).map(String::as_str) == Some(t)) {
+            self.active_turns.remove(session);
+        }
+    }
+
+    pub fn active_turn(&self, session: &str) -> Option<String> {
+        self.active_turns.get(session).cloned()
     }
 
     pub fn push(&mut self, session_id: impl Into<String>, kind: impl Into<String>, event: UiEvent) -> u64 {
@@ -1135,9 +1153,13 @@ impl MuseHost {
             "sessionId": session_id,
             "retract": false,
         });
-        if let Some(tid) = turn_id.filter(|t| !t.trim().is_empty()) {
-            params["turnId"] = json!(tid);
-        }
+        // O host recusa `turn/interrupt` sem turnId (invalidParams).
+        let tid = turn_id
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| self.events.lock().ok().and_then(|b| b.active_turn(session_id)))
+            .ok_or_else(|| "turno ainda iniciando: aguarde o turn/started".to_string())?;
+        params["turnId"] = json!(tid);
         self.client.request("turn/interrupt", params).await
     }
 
@@ -1345,6 +1367,17 @@ fn spawn_notification_pump(
     });
 }
 
+fn turn_id_of(params: &Value) -> Option<String> {
+    params
+        .get("turnId")
+        .or_else(|| params.pointer("/turn/turnId"))
+        .or_else(|| params.pointer("/turn/id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
 fn handle_notification(
     method: &str,
     params: &Value,
@@ -1366,6 +1399,9 @@ fn handle_notification(
 
     match method {
         "turn/started" => {
+            if let (Some(id), Ok(mut b)) = (turn_id_of(params), events.lock()) {
+                b.turn_started(&session, &id);
+            }
             push_event(
                 events,
                 &session,
@@ -1388,6 +1424,9 @@ fn handle_notification(
                     "turn/retracted" => "retracted".to_string(),
                     _ => "unqueued".to_string(),
                 });
+            if let Ok(mut b) = events.lock() {
+                b.turn_ended(&session, turn_id_of(params).as_deref());
+            }
             push_event(
                 events,
                 &session,
@@ -2231,5 +2270,26 @@ mod tests {
     fn session_title_with_multibyte_id_does_not_panic() {
         let info = parse_session_info(&json!({"sessionId": "a\u{e9}\u{e9}\u{e9}\u{e9}"}));
         assert!(info.title.starts_with("Sessao"));
+    }
+
+    #[tokio::test]
+    async fn interrupt_sends_turn_id_from_turn_started() {
+        let (host, mut writes, client) = build_connected_test_host().await;
+        // sem turno conhecido: erro local, nada vai ao host
+        assert!(host.interrupt("s1", None).await.is_err());
+        let host = Arc::new(host);
+        host.events.lock().unwrap().turn_started("s1", "t1");
+        let h = host.clone();
+        let task = tokio::spawn(async move { h.interrupt("s1", None).await });
+        let frame = next_frame(&mut writes).await;
+        assert_eq!(frame["method"], "turn/interrupt");
+        assert_eq!(frame["params"]["turnId"], "t1");
+        client.ingest(json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
+        task.await.unwrap().unwrap();
+        // terminal de OUTRO turno nao apaga o atual
+        host.events.lock().unwrap().turn_ended("s1", Some("velho"));
+        assert_eq!(host.events.lock().unwrap().active_turn("s1").as_deref(), Some("t1"));
+        host.events.lock().unwrap().turn_ended("s1", Some("t1"));
+        assert!(host.events.lock().unwrap().active_turn("s1").is_none());
     }
 }

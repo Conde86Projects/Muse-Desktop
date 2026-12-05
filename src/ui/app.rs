@@ -912,7 +912,6 @@ impl MuseCoworkApp {
 
         let use_worktree = self.isolate_worktree;
         let approval_mode = self.approval_mode.clone();
-        let level = self.config.computer_use_level;
         let level_file = self.level_file.clone();
         let tx = self.tx.clone();
 
@@ -945,28 +944,26 @@ impl MuseCoworkApp {
                 (base_workspace, None)
             };
 
-            let mcp_servers = if level != SafetyLevel::Off {
-                match std::env::current_exe() {
-                    Ok(exe) => Some(json!({
-                        "muse-cowork-screen": {
-                            "transport": "stdio",
-                            "command": exe.to_string_lossy().to_string(),
-                            "args": [
-                                "--mcp-screen",
-                                "--level-file",
-                                level_file.to_string_lossy().to_string()
-                            ]
-                        }
-                    })),
-                    Err(e) => {
-                        let _ = tx.send(AsyncMsg::SendError(format!(
-                            "Nao foi possivel localizar executavel atual para MCP: {e}"
-                        )));
-                        None
+            // Sempre registra: com o nivel `Off` o servidor lista zero ferramentas, e assim
+            // trocar o nivel na barra superior vale tambem para sessoes ja abertas.
+            let mcp_servers = match std::env::current_exe() {
+                Ok(exe) => Some(json!({
+                    "muse-cowork-screen": {
+                        "transport": "stdio",
+                        "command": exe.to_string_lossy().to_string(),
+                        "args": [
+                            "--mcp-screen",
+                            "--level-file",
+                            level_file.to_string_lossy().to_string()
+                        ]
                     }
+                })),
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::SendError(format!(
+                        "Nao foi possivel localizar executavel atual para MCP: {e}"
+                    )));
+                    None
                 }
-            } else {
-                None
             };
 
             match host
@@ -1807,6 +1804,11 @@ impl MuseCoworkApp {
 }
 
 impl eframe::App for MuseCoworkApp {
+    /// Ao fechar, o servidor de tela nao pode ficar com permissao aberta no arquivo.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = write_level_file(&self.level_file, SafetyLevel::Off);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_async_messages();
 
