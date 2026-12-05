@@ -2,7 +2,7 @@
 //! para orquestrar o processo filho `muse serve`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -790,6 +790,27 @@ pub struct PendingApproval {
     pub tool_name: String,
 }
 
+/// Acha o executavel do muse nas pastas do PATH tentando `.exe`, `.cmd` e `.bat` (nessa
+/// ordem). So vale para nome simples ou terminado em `.exe`; um caminho ou outra extensao
+/// escolhida pelo usuario e respeitado como veio.
+pub fn find_launcher(name: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let p = Path::new(name);
+    if p.components().count() > 1 {
+        return None;
+    }
+    let ext = p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    if ext.as_deref().is_some_and(|e| e != "exe") {
+        return None;
+    }
+    let stem = p.file_stem()?.to_str()?;
+    dirs.into_iter().find_map(|dir| {
+        ["exe", "cmd", "bat"]
+            .iter()
+            .map(|e| dir.join(format!("{stem}.{e}")))
+            .find(|c| c.is_file())
+    })
+}
+
 /// Partes de `turn/start.input`: o texto e ate 7 imagens (`mediaType` + `base64Data`).
 /// O host so aceita `text`, `image` e `skill`; arquivos comuns nao tem parte propria.
 pub const MAX_TURN_IMAGES: usize = 7;
@@ -831,7 +852,15 @@ impl MuseHost {
         workspace: &Path,
         sandbox: SandboxMode,
     ) -> Result<Self, String> {
-        let mut cmd = Command::new(binary);
+        // No Windows o muse instala como `muse.cmd`, que `Command::new("muse.exe")` nao acha.
+        let binary = if cfg!(windows) {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            find_launcher(binary, std::env::split_paths(&path))
+                .map_or_else(|| binary.to_string(), |p| p.to_string_lossy().into_owned())
+        } else {
+            binary.to_string()
+        };
+        let mut cmd = Command::new(&binary);
         cmd.args(sandbox.serve_args())
             .current_dir(workspace)
             .stdin(Stdio::piped())
@@ -1827,6 +1856,23 @@ fn extract_approval_summary(params: &Value) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn find_launcher_prefers_exe_then_cmd_and_respects_explicit_choices() {
+        let dir = std::env::temp_dir().join(format!("muse-path-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("muse.cmd"), "").unwrap();
+        // So ha .cmd: "muse" e "muse.exe" caem nele (era o erro "program not found").
+        assert_eq!(find_launcher("muse", [dir.clone()]), Some(dir.join("muse.cmd")));
+        assert_eq!(find_launcher("muse.exe", [dir.clone()]), Some(dir.join("muse.cmd")));
+        // Com .exe presente, ele vence.
+        std::fs::write(dir.join("muse.exe"), "").unwrap();
+        assert_eq!(find_launcher("muse", [dir.clone()]), Some(dir.join("muse.exe")));
+        // Caminho ou extensao explicita: nao mexe.
+        assert_eq!(find_launcher("C:\\x\\muse.exe", [dir.clone()]), None);
+        assert_eq!(find_launcher("muse.ps1", [dir.clone()]), None);
+        assert_eq!(find_launcher("outro", [dir.clone()]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn turn_input_parts_has_text_then_images_capped() {
         let imgs: Vec<(String, String)> =

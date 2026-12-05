@@ -8,7 +8,7 @@ Cliente desktop nativo em Rust (`eframe`/`egui` + `tokio`) para orquestrar o CLI
 Requisitos:
 - Rust (toolchain MSVC estavel)
 - `git` no `PATH` (para isolamento opcional em `git worktree`; o botao "Remover worktree da sessao" apaga a pasta e o branch, e o git recusa se houver alteracoes nao salvas)
-- `muse.exe` no `PATH` ou caminho informado diretamente na barra lateral da UI
+- `muse.exe` no `PATH` ou caminho informado em **Configuracoes** na UI
 
 ```powershell
 cargo build
@@ -41,9 +41,20 @@ cargo build --release
 cargo run --release
 ```
 
-## Apontando o binario `muse`
+## A interface
 
-Na barra lateral esquerda, no campo **Binario muse**, informe `muse` / `muse.exe` (caso esteja no `PATH`) ou o caminho absoluto do executavel. O valor e salvo automaticamente em JSON na pasta de configuracao do sistema operacional (`%APPDATA%\muse-cowork-rs\config.json` no Windows ou `~/.config/muse-cowork-rs/config.json` no Linux), junto com a lista de projetos e o nivel de Computer Use.
+- **Barra lateral:** marca, seletor de projeto, botao principal (**Conectar**, depois **+ Nova sessao**) e a lista de sessoes. No rodape ficam **Configuracoes** e o estado do host.
+- **Area central:** tela inicial sem sessao; com sessao, a conversa numa coluna de largura fixa (560 px) e o campo de mensagem arredondado. No campo: **Anexar** a esquerda; **modelo** e **Enviar** (ou **Parar (Esc)**) a direita.
+- **Anexos:** imagens (png, jpg, gif, webp, ate 5 MB, ate 7 por mensagem) vao como parte `image` do turno. Outros arquivos entram no texto como `[arquivo anexado: caminho]`, porque o host so aceita texto, imagem e skill.
+- **Modelo:** a lista vem de `model/list` e a troca usa `session/setModel`.
+- **Tema:** claro ou escuro, escolhido em Configuracoes e salvo.
+- **Confirmacoes:** "Observar e agir" e "Encerrar host" (com turnos em andamento) abrem um modal; Esc cancela.
+
+## Configuracoes
+
+O botao **Configuracoes** (rodape da barra lateral) abre a janela com: tema, nivel de Computer Use, aprovacao de ferramentas, programa `muse` (`muse` / `muse.exe` no `PATH` ou caminho absoluto), isolamento em git worktree, lista de projetos e **Encerrar host**. Esc fecha a janela. Tudo e salvo em JSON na pasta de configuracao do sistema (`%APPDATA%\muse-cowork-rs\config.json` no Windows ou `~/.config/muse-cowork-rs/config.json` no Linux).
+
+Modos de aprovacao: **Perguntar quando nao houver regra** (`ask` -> `promptUnmatched`), **Quando o agente pedir** (`workspace` -> `onRequest`) e **Sem perguntas** (`yolo` -> `allowAll`).
 
 ## Modelo de seguranca e Computer Use (`--level` / `--level-file`)
 
@@ -66,13 +77,14 @@ Em sessoes Wayland puras:
 ### Implementados com camada tipada/fluxo completo na UI e no cliente
 - Handshake: `initialize` (validacao de `serverInfo.name == "muse"`, `serverInfo.version`, `schema.version == 1`), notificacao `initialized`
 - Sessoes: `session/start` (com fallback automatico sem `approvalMode` em `approval_mode_ceiling` e registro de `config.mcpServers`), `session/list`, `session/read`, `session/resume`, `session/setApprovalMode`
-- Turnos: `turn/start` (com `workspaceRoots` quando isolado em worktree), `turn/interrupt` (`retract: false`, estado "Parando..." ate notificacao terminal)
+- Modelos: `model/list` (catalogo por sessao, com nova tentativa apos 3 s se falhar) e `session/setModel`
+- Turnos: `turn/start` (texto mais imagens, com `workspaceRoots` quando isolado em worktree), `turn/interrupt` (`retract: false`, estado "Parando..." ate notificacao terminal)
 - Aprovacoes: `approval/decide` (anti-replay por `(sessionId, approvalId) -> requirementId`, `requirementId` pinado no card, retry unico em `[retryable=true]`, tratamento de `-32051` como terminal, cards compostos ate `terminal=true`), recibo imediato `{}` para requests do servidor `approval/request` e `userInput/request`
 - Entrada do usuario e saidas: `userInput/answer`, `item/readOutput` (blocos limitados a 64 KiB, offset <= 64 MiB, `outputRef` <= 2048 chars)
 - Notificacoes tratadas no pump + `EventBuffer` (capacidade 2000) + `SerializedPoller`: `turn/started`, `turn/completed`, `turn/stopped`, `turn/retracted`, `turn/retryScheduled`, `turn/unqueued`, `item/started`, `item/delta`, `item/updated`, `item/completed`, `approval/requested`, `approval/updated`, `approval/resolved`, `userInput/requested`
 
 ### Sem camada propria (use `MuseHost::request` quando precisar)
-- `session/fork`, `session/setModel`, `session/setReasoningEffort`, `session/rename`, `session/compact`, `session/userShell`, `model/list`, `skill/list`, `approval/listPending`, `view/page`. Eram wrappers sem uso e foram removidos; recoloque cada um quando uma tela precisar dele.
+- `session/fork`, `session/setReasoningEffort`, `session/rename`, `session/compact`, `session/userShell`, `skill/list`, `approval/listPending`, `view/page`. Eram wrappers sem uso e foram removidos; recoloque cada um quando uma tela precisar dele.
 
 ### Apenas declarados / tolerados sem erro
 - Notificacoes informativas toleradas sem erro: `session/approvalModeChanged`, `session/branchChanged`, `session/contextUsage`, `session/tokenUsage`, `session/todoListChanged`, `session/goalChanged`, `skill/changed`, `muse/refused`
@@ -84,3 +96,5 @@ Em sessoes Wayland puras:
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+Os testes automaticos cobrem protocolo, worktree, servidor MCP e a logica da UI com dados simulados. Nada disso substitui rodar contra um `muse serve` real: veja o roteiro em [`docs/TESTE-REAL.md`](docs/TESTE-REAL.md).
