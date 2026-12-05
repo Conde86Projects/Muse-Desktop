@@ -9,7 +9,6 @@ use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use thiserror::Error;
 
 pub const MCP_SERVER_NAME: &str = "muse-cowork-screen";
 pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -55,17 +54,26 @@ impl SafetyLevel {
 }
 
 /// Erro da camada de captura/input de plataforma.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ScreenError {
-    #[error("plataforma nao suportada para Computer Use: {0}")]
     PlatformUnsupported(String),
-    #[error("falha na captura de tela: {0}")]
     CaptureFailed(String),
-    #[error("falha no driver de input: {0}")]
     InputFailed(String),
-    #[error("parametro invalido: {0}")]
     InvalidInput(String),
 }
+
+impl std::fmt::Display for ScreenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PlatformUnsupported(m) => write!(f, "plataforma nao suportada para Computer Use: {m}"),
+            Self::CaptureFailed(m) => write!(f, "falha na captura de tela: {m}"),
+            Self::InputFailed(m) => write!(f, "falha no driver de input: {m}"),
+            Self::InvalidInput(m) => write!(f, "parametro invalido: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for ScreenError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureTarget {
@@ -811,8 +819,11 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
 
 /// Arquivo (ao lado do arquivo de nivel) onde o servidor grava a hora da ultima ferramenta usada.
 pub fn activity_file_path(level_file: &Path) -> PathBuf {
-    level_file.with_file_name("computer_use_activity.txt")
+    level_file.with_extension("activity")
 }
+
+/// O app "bate" no arquivo de nivel a cada poucos segundos; sem batida o app morreu e o nivel vale `Off`.
+pub const LEVEL_FILE_STALE: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub fn now_unix_ms() -> u128 {
     std::time::SystemTime::now()
@@ -830,6 +841,14 @@ pub fn activity_is_recent(stamp: &str, now_ms: u128, window_ms: u128) -> bool {
 }
 
 pub fn read_level_file_fail_closed(path: &Path) -> SafetyLevel {
+    let fresh = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < LEVEL_FILE_STALE);
+    if !fresh {
+        return SafetyLevel::Off;
+    }
     match std::fs::read_to_string(path) {
         Ok(content) => SafetyLevel::parse_strict(&content).unwrap_or(SafetyLevel::Off),
         Err(_) => SafetyLevel::Off,
@@ -1142,7 +1161,7 @@ mod tests {
     fn level_file_updates_dynamically_and_fails_closed() {
         let tmp = std::env::temp_dir().join(format!(
             "muse_cowork_level_test_{}.txt",
-            uuid::Uuid::new_v4()
+            uuid::Uuid::now_v7()
         ));
         std::fs::write(&tmp, "observe\n").unwrap();
 
@@ -1177,6 +1196,26 @@ mod tests {
             .unwrap();
         assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 0);
 
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn stale_level_file_means_the_app_died_so_level_is_off() {
+        let tmp = std::env::temp_dir().join(format!(
+            "muse_cowork_stale_test_{}.txt",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::write(&tmp, "act").unwrap();
+        assert_eq!(read_level_file_fail_closed(&tmp), SafetyLevel::ObserveAndAct);
+
+        let old = std::time::SystemTime::now() - LEVEL_FILE_STALE - std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(read_level_file_fail_closed(&tmp), SafetyLevel::Off);
         let _ = std::fs::remove_file(&tmp);
     }
 

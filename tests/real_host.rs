@@ -7,6 +7,9 @@
 //!
 //! Cobre handshake, `session/list`, `model/list`, `session/start` e `session/setApprovalMode`. Nao envia turno: isso
 //! gastaria cota do modelo.
+//!
+//! Cada execucao deixa uma sessao `muse-real-*` na lista do Muse: o protocolo nao tem como apagar
+//! sessao, entao apague a mais na mao quando enjoar delas.
 
 use std::time::Duration;
 
@@ -22,7 +25,7 @@ fn muse_bin() -> String {
 #[tokio::test]
 #[ignore = "precisa de um muse real instalado"]
 async fn real_host_handshake_models_and_session() {
-    let workspace = std::env::temp_dir().join(format!("muse-real-{}", uuid::Uuid::new_v4()));
+    let workspace = std::env::temp_dir().join(format!("muse-real-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&workspace).unwrap();
 
     let host = MuseHost::spawn(&muse_bin(), &workspace, SandboxMode::Workspace)

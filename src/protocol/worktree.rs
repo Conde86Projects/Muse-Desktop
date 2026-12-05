@@ -117,7 +117,7 @@ mod tests {
     use super::*;
 
     fn temp_repo() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("muse-wt-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("muse-wt-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         for args in [
             &["init", "-q"][..],

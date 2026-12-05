@@ -1869,7 +1869,7 @@ mod tests {
 
     #[test]
     fn find_launcher_prefers_exe_then_cmd_and_respects_explicit_choices() {
-        let dir = std::env::temp_dir().join(format!("muse-path-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("muse-path-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("muse.cmd"), "").unwrap();
         // So ha .cmd: "muse" e "muse.exe" caem nele (era o erro "program not found").

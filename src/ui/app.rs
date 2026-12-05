@@ -94,8 +94,62 @@ fn config_file_path() -> PathBuf {
     app_data_dir().join("config.json")
 }
 
+/// Um arquivo por instancia do app: duas janelas nao se desligam mutuamente.
 pub fn level_state_file_path() -> PathBuf {
-    app_data_dir().join("computer_use_level.txt")
+    app_data_dir().join(format!("computer_use_level_{}.txt", std::process::id()))
+}
+
+/// Apaga arquivos de nivel/atividade de instancias que morreram (mais de 1 h sem batida).
+fn remove_stale_level_files() {
+    let Ok(entries) = std::fs::read_dir(app_data_dir()) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ours = name.starts_with("computer_use_level_")
+            && (name.ends_with(".txt") || name.ends_with(".activity"));
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(3600));
+        if ours && old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Tarefa de fundo: bate no arquivo de nivel (prova de vida para o servidor de tela) e
+/// confere o arquivo de atividade sem tocar o disco na thread da janela.
+fn spawn_level_heartbeat(
+    rt: &Runtime,
+    ctx: egui::Context,
+    level_file: PathBuf,
+    agent_active: Arc<AtomicBool>,
+) {
+    rt.spawn(async move {
+        let activity = activity_file_path(&level_file);
+        let mut tick: u32 = 0;
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            tick = tick.wrapping_add(1);
+            let (lf, af) = (level_file.clone(), activity.clone());
+            let beat = tick % 8 == 0; // a cada 2 s
+            let active = tokio::task::spawn_blocking(move || {
+                if beat {
+                    if let Ok(f) = std::fs::File::options().write(true).open(&lf) {
+                        let _ = f.set_modified(std::time::SystemTime::now());
+                    }
+                }
+                std::fs::read_to_string(af)
+                    .is_ok_and(|s| activity_is_recent(&s, now_unix_ms(), AGENT_ACTIVE_WINDOW_MS))
+            })
+            .await
+            .unwrap_or(false);
+            if agent_active.swap(active, Ordering::Relaxed) != active {
+                ctx.request_repaint();
+            }
+        }
+    });
 }
 
 /// "Observar e agir" nunca volta sozinho: exige a confirmacao de novo a cada execucao.
@@ -116,14 +170,16 @@ fn load_config() -> AppConfig {
     cfg
 }
 
-fn save_config(cfg: &AppConfig) {
+/// Grava em arquivo temporario e renomeia: uma queda no meio nao deixa o config cortado.
+fn save_config(cfg: &AppConfig) -> Result<(), String> {
     let path = config_file_path();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    if let Ok(text) = serde_json::to_string_pretty(cfg) {
-        let _ = std::fs::write(path, text);
-    }
+    let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 fn write_level_file(path: &Path, level: SafetyLevel) -> Result<(), String> {
@@ -826,6 +882,11 @@ pub struct MuseCoworkApp {
     rt: Arc<Runtime>,
     config: AppConfig,
     level_file: PathBuf,
+    /// Atualizado pela tarefa de fundo: o agente usou a tela ha pouco.
+    agent_active: Arc<AtomicBool>,
+    /// Reconexao automatica: tentativas seguidas e quando tentar de novo.
+    retries: u32,
+    retry_at: Option<Instant>,
     act_confirmed_this_session: bool,
     pending_act_dialog: bool,
     settings_open: bool,
@@ -871,7 +932,10 @@ impl MuseCoworkApp {
         let config = load_config();
         apply_theme(&cc.egui_ctx, config.dark_theme);
         let level_file = level_state_file_path();
+        remove_stale_level_files();
         let _ = write_level_file(&level_file, config.computer_use_level);
+        let agent_active = Arc::new(AtomicBool::new(false));
+        spawn_level_heartbeat(&rt, cc.egui_ctx.clone(), level_file.clone(), agent_active.clone());
         let selected_project = config.projects.first().cloned();
         let (tx, rx) = mpsc::unbounded_channel();
 
@@ -879,6 +943,9 @@ impl MuseCoworkApp {
             rt,
             config,
             level_file,
+            agent_active,
+            retries: 0,
+            retry_at: None,
             act_confirmed_this_session: false,
             pending_act_dialog: false,
             settings_open: false,
@@ -971,6 +1038,8 @@ impl MuseCoworkApp {
                     sessions,
                 } => {
                     self.connecting = false;
+                    self.retries = 0;
+                    self.retry_at = None;
                     self.status_line = format!(
                         "Conectado: {} {} ({workspace})",
                         host.info.server_name, host.info.server_version
@@ -1005,6 +1074,11 @@ impl MuseCoworkApp {
                 }
                 AsyncMsg::HostError(e) => {
                     self.connecting = false;
+                    if self.retries < MAX_RECONNECTS {
+                        self.retry_at =
+                            Some(Instant::now() + Duration::from_secs(2u64 << self.retries));
+                        self.retries += 1;
+                    }
                     self.banner_error = Some(e);
                     self.status_line = "Erro no host".to_string();
                 }
@@ -1248,7 +1322,8 @@ impl MuseCoworkApp {
         self.rt.spawn(async move {
             let project_root = PathBuf::from(&base_workspace);
             let (session_root, moved_root) = if use_worktree {
-                let short_id = &uuid::Uuid::new_v4().to_string()[..8];
+                let full_id = uuid::Uuid::now_v7().simple().to_string();
+                let short_id = &full_id[full_id.len() - 8..]; // o inicio do v7 e a hora; o fim e aleatorio
                 let wt_name = format!("wt-{short_id}");
                 let branch = worktree_branch(&wt_name);
                 let base_path = project_root.clone();
@@ -1539,9 +1614,15 @@ impl MuseCoworkApp {
         });
     }
 
+    fn persist_config(&mut self) {
+        if let Err(e) = save_config(&self.config) {
+            self.banner_error = Some(format!("Não consegui salvar as configurações: {e}"));
+        }
+    }
+
     fn apply_computer_use_level(&mut self, level: SafetyLevel) {
         self.config.computer_use_level = level;
-        save_config(&self.config);
+        self.persist_config();
         if let Err(e) = write_level_file(&self.level_file, level) {
             self.banner_error = Some(e);
         } else {
@@ -1574,7 +1655,7 @@ impl MuseCoworkApp {
                 if dark != self.config.dark_theme {
                     self.config.dark_theme = dark;
                     apply_theme(ctx, dark);
-                    save_config(&self.config);
+                    self.persist_config();
                 }
 
                 ui.add_space(8.0);
@@ -1645,12 +1726,12 @@ impl MuseCoworkApp {
                         .hint_text("muse ou caminho completo"),
                 );
                 if bin_resp.lost_focus() {
-                    save_config(&self.config);
+                    self.persist_config();
                 }
                 ui.horizontal(|ui| {
                     let can_test = self.selected_project.is_some() && !self.connecting;
                     if ui.add_enabled(can_test, egui::Button::new("Testar e conectar")).clicked() {
-                        save_config(&self.config);
+                        self.persist_config();
                         if let Some(proj) = self.selected_project.clone() {
                             self.connect_host(proj);
                         }
@@ -1684,7 +1765,7 @@ impl MuseCoworkApp {
                     if self.selected_project.as_deref() == Some(p.as_str()) {
                         self.selected_project = self.config.projects.first().cloned();
                     }
-                    save_config(&self.config);
+                    self.persist_config();
                 }
                 ui.horizontal(|ui| {
                     ui.add(
@@ -1699,7 +1780,7 @@ impl MuseCoworkApp {
                             self.selected_project = Some(p);
                             self.auto_connect = true;
                             self.new_project_input.clear();
-                            save_config(&self.config);
+                            self.persist_config();
                         }
                     }
                 });
@@ -1870,9 +1951,9 @@ impl MuseCoworkApp {
         if has_worktree && ui.button("Remover worktree da sessão").clicked() {
             self.remove_active_worktree();
         }
-        let sessions = self.sessions.clone();
+        let sessions = &self.sessions;
         let query = self.session_filter.trim().to_lowercase();
-        let groups = group_sessions(&sessions, &query, chrono::Local::now().fixed_offset());
+        let groups = group_sessions(sessions, &query, chrono::Local::now().fixed_offset());
         let active = self.active_session_id.clone();
         let mut open_session: Option<String> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -2631,15 +2712,15 @@ fn confirm_modal(
 impl eframe::App for MuseCoworkApp {
     /// Ao fechar, o servidor de tela nao pode ficar com permissao aberta no arquivo.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let _ = write_level_file(&self.level_file, SafetyLevel::Off);
+        let _ = std::fs::remove_file(&self.level_file);
+        let _ = std::fs::remove_file(activity_file_path(&self.level_file));
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_async_messages();
-        // Borda azul pulsando enquanto o agente usa a tela; confere o arquivo a cada 250 ms.
+        // Borda azul pulsando enquanto o agente usa a tela (a tarefa de fundo confere o arquivo).
         if self.config.computer_use_level != SafetyLevel::Off
-            && std::fs::read_to_string(activity_file_path(&self.level_file))
-                .is_ok_and(|s| activity_is_recent(&s, now_unix_ms(), AGENT_ACTIVE_WINDOW_MS))
+            && self.agent_active.load(Ordering::Relaxed)
         {
             show_agent_overlay(ctx);
         }
@@ -2649,8 +2730,17 @@ impl eframe::App for MuseCoworkApp {
                 let ok = self.host.as_ref().is_some_and(|h| h.is_alive())
                     && self.host_workspace.as_deref() == Some(proj.as_str());
                 if !ok {
-                    self.auto_connect = false;
-                    self.connect_host(proj);
+                    let dropped = self.host.as_ref().is_some_and(|h| !h.is_alive())
+                        && self.retries < MAX_RECONNECTS;
+                    let retry_due = self.retry_at.is_some_and(|t| Instant::now() >= t);
+                    if self.auto_connect || dropped || retry_due {
+                        self.auto_connect = false;
+                        self.retry_at = None;
+                        if dropped {
+                            self.retries += 1;
+                        }
+                        self.connect_host(proj);
+                    }
                 }
             }
         }
@@ -2686,7 +2776,7 @@ impl eframe::App for MuseCoworkApp {
         // Fechar Configuracoes (Esc ou X) com um campo em edicao nao dispara lost_focus:
         // grava aqui para o caminho do muse nao se perder.
         if settings_was_open && !self.settings_open {
-            save_config(&self.config);
+            self.persist_config();
         }
         self.render_sidebar(ctx);
         self.render_center(ctx);
@@ -2911,6 +3001,8 @@ fn group_sessions<'a>(
 
 /// Por quanto tempo depois da ultima ferramenta o agente ainda conta como "usando a tela".
 const AGENT_ACTIVE_WINDOW_MS: u128 = 4_000;
+/// Tentativas seguidas de reconectar o host sozinho (espera 2 s, 4 s, 8 s, ...).
+const MAX_RECONNECTS: u32 = 5;
 
 /// Aviso de que o agente esta vendo ou controlando a tela: quatro faixas azuis nas bordas
 /// (a de cima leva o texto), sempre no topo, sem foco e deixando o mouse passar. Sao janelas
@@ -3058,7 +3150,7 @@ mod tests {
 
     #[test]
     fn load_attachment_sends_images_inline_and_other_files_by_path() {
-        let dir = std::env::temp_dir().join(format!("muse-att-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("muse-att-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let png = dir.join("a.PNG");
         std::fs::write(&png, [1u8, 2, 3]).unwrap();
@@ -3161,7 +3253,7 @@ mod tests {
 
     #[test]
     fn oversized_image_is_rejected_from_metadata() {
-        let dir = std::env::temp_dir().join(format!("muse-big-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("muse-big-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let big = dir.join("grande.png");
         std::fs::write(&big, vec![0u8; crate::protocol::muse_rpc::MAX_TURN_IMAGE_BYTES + 1]).unwrap();
@@ -3249,7 +3341,7 @@ mod tests {
 
     #[test]
     fn session_worktree_removal_deletes_folder_and_its_branch() {
-        let repo = std::env::temp_dir().join(format!("muse-app-wt-{}", uuid::Uuid::new_v4()));
+        let repo = std::env::temp_dir().join(format!("muse-app-wt-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
             let ok = std::process::Command::new("git")
