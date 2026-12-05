@@ -2177,42 +2177,67 @@ impl MuseCoworkApp {
                                 self.composer_text.trim_end_matches('\n').to_string();
                             self.send_composer();
                         }
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            // Esquerda: anexar imagem ou documento.
+                        ui.add_space(8.0);
+                        // Linha de altura fixa e itens centralizados: nada fica fora da linha.
+                        // Espacamento proprio da linha: botoes com respiro 20x10, gap de 8.
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 38.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                            // Meio da linha: o seletor de modelo e posto nele por retangulo, porque o
+                            // ComboBox ignora o alinhamento do layout e cola no topo.
+                            let row_cy = ui.max_rect().center().y;
+                            let row_space = ui.spacing_mut();
+                            row_space.button_padding = egui::vec2(20.0, 10.0);
+                            row_space.item_spacing = egui::vec2(8.0, 8.0);
+                            row_space.icon_spacing = 8.0;
+                            // Esquerda: anexar como botao de icone (clipe).
+                            let attach_enabled =
+                                has_session && !running && !self.picking_files;
                             let attach = ui
                                 .add_enabled(
-                                    has_session && !running && !self.picking_files,
-                                    egui::Button::new("Anexar").min_size(egui::vec2(72.0, 30.0)),
+                                    attach_enabled,
+                                    egui::Button::new("")
+                                        .frame(false)
+                                        .min_size(egui::vec2(38.0, 38.0))
+                                        .corner_radius(12.0),
                                 )
                                 .on_hover_text("Anexar imagem ou documento");
+                            paint_paperclip(
+                                ui.painter(),
+                                attach.rect.center(),
+                                if attach_enabled {
+                                    text_primary()
+                                } else {
+                                    ui.visuals().weak_text_color()
+                                },
+                            );
                             if attach.clicked() {
                                 want_attach = true;
                             }
-                            // Direita: enviar (ou parar) e, a esquerda dele, o modelo.
+                            // Direita: chip do modelo e botao redondo de enviar/parar.
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if running {
-                                    let label = if stopping { "Parando..." } else { "Parar (Esc)" };
-                                    let stop = egui::Button::new(
-                                        egui::RichText::new(label).color(bg_root()).strong(),
-                                    )
-                                    .fill(danger_red())
-                                    .min_size(egui::vec2(96.0, 30.0));
-                                    if ui.add_enabled(!stopping, stop).clicked() {
+                                    let stop = round_action_button(ui, !stopping, true, danger_red())
+                                        .on_hover_text("Parar (Esc)");
+                                    if stopping {
+                                        ui.label(
+                                            egui::RichText::new("Parando…")
+                                                .small()
+                                                .color(text_muted()),
+                                        );
+                                    } else if stop.clicked() {
                                         self.trigger_interrupt();
                                     }
-                                } else if ui
-                                    .add_enabled(
-                                        has_session && !self.composer_text.trim().is_empty(),
-                                        egui::Button::new(
-                                            egui::RichText::new("Enviar").color(bg_root()).strong(),
-                                        )
-                                        .fill(accent_ink())
-                                        .min_size(egui::vec2(72.0, 30.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.send_composer();
+                                } else {
+                                    let can_send = has_session
+                                        && !self.composer_text.trim().is_empty();
+                                    let send =
+                                        round_action_button(ui, can_send, false, accent_ink())
+                                            .on_hover_text("Enviar");
+                                    if can_send && send.clicked() {
+                                        self.send_composer();
+                                    }
                                 }
                                 let current = self
                                     .models
@@ -2220,28 +2245,84 @@ impl MuseCoworkApp {
                                     .find(|m| m.active)
                                     .map(|m| m.label.clone())
                                     .unwrap_or_else(|| "Modelo".to_string());
+                                // O chip abraca o rotulo: mede o texto e soma seta + respiro.
+                                let label_size = ui.ctx().fonts(|fonts| {
+                                    fonts
+                                        .layout_no_wrap(
+                                            current.clone(),
+                                            egui::TextStyle::Small.resolve(ui.style()),
+                                            egui::Color32::TRANSPARENT,
+                                        )
+                                        .size()
+                                });
+                                let (label_w, label_h) = (label_size.x, label_size.y);
+                                // Espacamento do chip fixado aqui e dentro do ComboBox: a mesma conta
+                                // dimensiona o retangulo e o botao, e o texto cai no centro da linha.
+                                let chip_pad = egui::vec2(20.0, 8.0);
+                                let chip_w = (label_w
+                                    + ui.spacing().icon_width
+                                    + ui.spacing().icon_spacing
+                                    + 2.0 * chip_pad.x
+                                    + 6.0)
+                                    .clamp(72.0, 280.0);
                                 ui.add_enabled_ui(has_session && !running && !self.models.is_empty(), |ui| {
-                                    egui::ComboBox::from_id_salt("model_combo")
-                                        .selected_text(current)
-                                        .width(220.0)
-                                        .show_ui(ui, |ui| {
-                                            for m in &self.models {
-                                                if ui.selectable_label(m.active, &m.label).clicked()
-                                                    && !m.active
-                                                {
-                                                    chosen_model = Some(m.clone());
-                                                }
+                                    // Chip sem borda, como no app de referencia: so texto + seta. O ComboBox
+                                    // se posiciona no topo da area livre; a celula com a altura dele deixa a
+                                    // linha centralizar, na mesma altura do clipe e do botao de enviar.
+                                    let chip_h = label_h + 2.0 * chip_pad.y;
+                                    let chip_rect = egui::Rect::from_min_size(
+                                        egui::pos2(
+                                            ui.available_rect_before_wrap().right()
+                                                - chip_w
+                                                - chip_pad.x,
+                                            row_cy - chip_h / 2.0,
+                                        ),
+                                        egui::vec2(chip_w + chip_pad.x, chip_h),
+                                    );
+                                    ui.allocate_new_ui(
+                                        egui::UiBuilder::new().max_rect(chip_rect),
+                                        |ui| {
+                                        ui.spacing_mut().button_padding = chip_pad;
+                                        ui.spacing_mut().interact_size.y = chip_h;
+                                        {
+                                            let v = ui.visuals_mut();
+                                            for w in [
+                                                &mut v.widgets.inactive,
+                                                &mut v.widgets.hovered,
+                                                &mut v.widgets.active,
+                                                &mut v.widgets.open,
+                                            ] {
+                                                w.bg_fill = egui::Color32::TRANSPARENT;
+                                                w.weak_bg_fill = egui::Color32::TRANSPARENT;
+                                                w.bg_stroke = egui::Stroke::NONE;
                                             }
-                                        })
-                                        .response
-                                        .on_disabled_hover_text(
-                                            "Disponível com uma sessão aberta, sem turno em andamento e com a lista de modelos carregada.",
-                                        );
+                                            v.widgets.hovered.bg_fill = hover_fill();
+                                            v.widgets.active.bg_fill = press_fill();
+                                            v.widgets.open.bg_fill = press_fill();
+                                        }
+                                        egui::ComboBox::from_id_salt("model_combo")
+                                            .selected_text(egui::RichText::new(&current).small())
+                                            .width(chip_w)
+                                            .height(38.0)
+                                            .show_ui(ui, |ui| {
+                                                for m in &self.models {
+                                                    if ui.selectable_label(m.active, &m.label).clicked()
+                                                        && !m.active
+                                                    {
+                                                        chosen_model = Some(m.clone());
+                                                    }
+                                                }
+                                            })
+                                            .response
+                                            .on_disabled_hover_text(
+                                                "Disponível com uma sessão aberta, sem turno em andamento e com a lista de modelos carregada.",
+                                            )
+                                    });
                                 });
                             });
                         });
                     });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
                     ui.label(egui::RichText::new(&self.status_line).small().color(text_muted()));
                 });
@@ -2566,6 +2647,111 @@ impl eframe::App for MuseCoworkApp {
     }
 }
 
+/// Botao redondo de enviar (seta) ou parar (quadrado), no formato do app de
+/// referencia: circulo pintado a mao para nao depender de glifos da fonte.
+fn round_action_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    stop: bool,
+    fill: egui::Color32,
+) -> egui::Response {
+    let d = 38.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(d, d), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let c = rect.center();
+        let r = d / 2.0 - 1.0;
+        let bg = if enabled {
+            fill
+        } else {
+            ui.visuals().widgets.inactive.weak_bg_fill
+        };
+        ui.painter().circle_filled(c, r, bg);
+        let fg = if enabled {
+            bg_root()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        if stop {
+            ui.painter()
+                .rect_filled(egui::Rect::from_center_size(c, egui::vec2(15.0, 15.0)), 2.0, fg);
+        } else {
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x, c.y - 6.75),
+                    egui::pos2(c.x + 7.0, c.y + 6.75),
+                    egui::pos2(c.x, c.y + 2.75),
+                    egui::pos2(c.x - 7.0, c.y + 6.75),
+                ],
+                fg,
+                egui::Stroke::NONE,
+            ));
+        }
+        if enabled && resp.hovered() {
+            ui.painter().circle_stroke(
+                c,
+                r + 1.5,
+                egui::Stroke::new(1.5_f32, ui.visuals().widgets.hovered.bg_stroke.color),
+            );
+        }
+    }
+    resp
+}
+
+/// Clipe de papel desenhado a mao (pontos) para o botao Anexar,
+/// sem depender de glifos da fonte.
+fn paint_paperclip(painter: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
+    let hw = 5.2_f32;
+    let (top, bottom) = (c.y - 6.7, c.y + 6.7);
+    let r = 5.2_f32;
+    // Cada fio e uma polilinha; os pontos sao adensados para o traco ficar continuo.
+    let mut wires: Vec<Vec<egui::Pos2>> = Vec::new();
+    let mut outline = Vec::new();
+    let corners = [
+        (c.x + hw - r, top + r, 270.0_f32, 360.0_f32),
+        (c.x + hw - r, bottom - r, 0.0_f32, 90.0_f32),
+        (c.x - hw + r, bottom - r, 90.0_f32, 180.0_f32),
+        (c.x - hw + r, top + r, 180.0_f32, 270.0_f32),
+    ];
+    for (cx, cy, a0, a1) in corners {
+        for i in 0..=10 {
+            let a = (a0 + (a1 - a0) * i as f32 / 10.0).to_radians();
+            outline.push(egui::pos2(cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    wires.push(outline);
+    wires.push(vec![
+        egui::pos2(c.x, top + 3.4),
+        egui::pos2(c.x, bottom - 2.3),
+    ]);
+    let mut hook = Vec::new();
+    for i in 0..=8 {
+        let a = (0.0_f32 + 180.0 * i as f32 / 8.0).to_radians();
+        hook.push(egui::pos2(c.x - 2.5 + 2.5 * a.cos(), bottom - 2.3 + 2.5 * a.sin()));
+    }
+    wires.push(hook);
+    for wire in wires {
+        let mut prev: Option<egui::Pos2> = None;
+        for &p in &wire {
+            if let Some(a) = prev {
+                let dist = a.distance(p);
+                let n = (dist / 1.0).ceil() as usize;
+                for i in 0..n {
+                    let t = i as f32 / n as f32;
+                    painter.circle_filled(
+                        egui::pos2(a.x + (p.x - a.x) * t, a.y + (p.y - a.y) * t),
+                        1.1,
+                        color,
+                    );
+                }
+            }
+            prev = Some(p);
+        }
+        if let Some(last) = wire.last() {
+            painter.circle_filled(*last, 1.1, color);
+        }
+    }
+}
+
 /// Nomes para o usuario; os valores do protocolo (ask/workspace/yolo) ficam por baixo.
 fn approval_label(mode: &str) -> &str {
     // ask -> promptUnmatched, workspace -> onRequest, yolo -> allowAll (SPEC.md do repo de referencia).
@@ -2647,6 +2833,7 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     };
     visuals.window_shadow = shadow;
     visuals.popup_shadow = shadow;
+    visuals.menu_corner_radius = egui::CornerRadius::same(10);
     ctx.set_visuals(visuals);
     // Escala propria: o padrao do egui tem texto "small" de 9 px, pequeno demais para ler.
     ctx.style_mut(|style| {
@@ -2659,6 +2846,13 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
             (TextStyle::Monospace, FontId::new(13.0, Monospace)),
         ]
         .into();
+        // Respiro proprio: o padrao do egui deixa botoes apertados e janelas/menus
+        // colados nas bordas.
+        style.spacing.button_padding = egui::vec2(12.0, 8.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.window_margin = egui::Margin::same(16);
+        style.spacing.menu_margin = egui::Margin::same(8);
+        style.spacing.indent = 20.0;
     });
 }
 #[cfg(test)]
