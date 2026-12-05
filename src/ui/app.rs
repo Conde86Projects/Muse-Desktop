@@ -1929,8 +1929,11 @@ impl MuseCoworkApp {
                 let active_sid = self.active_session_id.clone();
                 let available_h = (ui.available_height() - 130.0).max(120.0);
 
+                // Com sessao a area ocupa a altura toda e o campo de mensagem fica embaixo; so a
+                // tela de boas-vindas (sem sessao) encolhe para o campo ficar no meio.
                 egui::ScrollArea::vertical()
                     .max_height(available_h)
+                    .auto_shrink([true, active_sid.is_none()])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         if let Some(sid) = active_sid.as_deref() {
