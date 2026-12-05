@@ -68,7 +68,28 @@ pub fn create(workspace: &Path, name: &str, branch: &str, base_ref: &str) -> Res
     let mut cmd = git(workspace);
     cmd.args(["worktree", "add", "-b", branch]).arg(&target).arg(base_ref);
     run(cmd, "git worktree add")?;
+    // Best effort: sem isso o `.muse/` aparece no git status e entra num `git add -A`.
+    let _ = ignore_muse_dir(workspace);
     Ok(target)
+}
+
+/// Acrescenta `.muse/` em `.git/info/exclude` (local, nao altera o .gitignore do projeto).
+fn ignore_muse_dir(workspace: &Path) -> Result<(), String> {
+    let out = git(workspace)
+        .args(["rev-parse", "--git-path", "info/exclude"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let path = workspace.join(rel);
+    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    if current.lines().any(|l| l.trim() == ".muse/") {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let sep = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
+    std::fs::write(&path, format!("{current}{sep}.muse/\n")).map_err(|e| e.to_string())
 }
 
 /// Remove um worktree sob `.muse/worktrees/` e apaga o branch se ja estiver integrado.
@@ -133,6 +154,18 @@ mod tests {
         let mut cmd = git(&ws);
         cmd.args(["rev-parse", "--verify", "-q", "muse/wt-a"]);
         assert!(run(cmd, "git").is_err());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn create_keeps_muse_dir_out_of_git_status() {
+        let ws = temp_repo();
+        create(&ws, "wt-b", "muse/wt-b", "HEAD").unwrap();
+        create(&ws, "wt-c", "muse/wt-c", "HEAD").unwrap(); // 2a vez nao duplica a linha
+        let exclude = std::fs::read_to_string(ws.join(".git/info/exclude")).unwrap();
+        assert_eq!(exclude.lines().filter(|l| *l == ".muse/").count(), 1);
+        let out = git(&ws).args(["status", "--porcelain"]).output().unwrap();
+        assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
         let _ = std::fs::remove_dir_all(&ws);
     }
 

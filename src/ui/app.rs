@@ -76,12 +76,22 @@ pub fn level_state_file_path() -> PathBuf {
     app_data_dir().join("computer_use_level.txt")
 }
 
+/// "Observar e agir" nunca volta sozinho: exige a confirmacao de novo a cada execucao.
+fn safe_start_level(saved: SafetyLevel) -> SafetyLevel {
+    match saved {
+        SafetyLevel::ObserveAndAct => SafetyLevel::ObserveOnly,
+        other => other,
+    }
+}
+
 fn load_config() -> AppConfig {
     let path = config_file_path();
-    std::fs::read_to_string(path)
+    let mut cfg: AppConfig = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.computer_use_level = safe_start_level(cfg.computer_use_level);
+    cfg
 }
 
 fn save_config(cfg: &AppConfig) {
@@ -1346,7 +1356,9 @@ impl MuseCoworkApp {
                 let has_worktree = self
                     .active_session_id
                     .as_ref()
-                    .is_some_and(|id| self.session_moved_roots.contains_key(id));
+                    .is_some_and(|id| {
+                        self.session_moved_roots.contains_key(id) && !self.chat.is_running(id)
+                    });
                 if has_worktree && ui.button("Remover worktree da sessao").clicked() {
                     self.remove_active_worktree();
                 }
@@ -1900,6 +1912,37 @@ mod tests {
         t.stopping_sessions.insert("s2".into());
         t.start_failed("s2", id);
         assert!(!t.is_running("s2") && t.stopping_sessions.is_empty());
+    }
+
+    #[test]
+    fn saved_act_level_does_not_survive_restart() {
+        assert_eq!(safe_start_level(SafetyLevel::ObserveAndAct), SafetyLevel::ObserveOnly);
+        assert_eq!(safe_start_level(SafetyLevel::Off), SafetyLevel::Off);
+        assert_eq!(safe_start_level(SafetyLevel::ObserveOnly), SafetyLevel::ObserveOnly);
+    }
+
+    #[test]
+    fn session_worktree_removal_deletes_folder_and_its_branch() {
+        let repo = std::env::temp_dir().join(format!("muse-app-wt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(ok.status.success());
+            String::from_utf8_lossy(&ok.stdout).to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "i"]);
+        let name = "wt-test";
+        let wt = worktree::create(&repo, name, &worktree_branch(name), "HEAD").unwrap();
+        remove_session_worktree(&repo, &wt.to_string_lossy()).unwrap();
+        assert!(!wt.exists());
+        assert!(git(&["branch", "--list", &worktree_branch(name)]).trim().is_empty());
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

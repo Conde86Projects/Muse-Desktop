@@ -367,7 +367,8 @@ pub fn kill_process_tree(pid: u32) {
     #[cfg(not(windows))]
     let mut command = {
         let mut cmd = std::process::Command::new("kill");
-        cmd.args(["-9", &pid.to_string()]);
+        // `-pid` = grupo inteiro (o host foi iniciado com process_group(0)).
+        cmd.args(["-9", "--", &format!("-{pid}")]);
         cmd
     };
     let _ = command
@@ -409,6 +410,16 @@ impl MuseClient {
 
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow()
+    }
+
+    /// Linha de stdout que nao e JSON valido: vai para a cauda de diagnostico, nao some.
+    fn note_bad_line(&self, line: &str) {
+        if let Ok(mut q) = self.stderr_tail.lock() {
+            if q.len() >= STDERR_TAIL_LIMIT {
+                q.pop_front();
+            }
+            q.push_back(format!("[stdout nao-JSON] {}", line.chars().take(200).collect::<String>()));
+        }
     }
 
     pub fn stderr_tail_lines(&self) -> Vec<String> {
@@ -796,6 +807,9 @@ impl MuseHost {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
+        // Grupo proprio: no Linux o kill de emergencia mata o grupo, nao so o pid.
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         #[cfg(windows)]
         {
@@ -877,8 +891,9 @@ impl MuseHost {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         for line in split_lines(&mut raw_buf, &chunk[..n]) {
-                            if let Ok(frame) = serde_json::from_str::<Value>(&line) {
-                                client_reader.ingest(frame).await;
+                            match serde_json::from_str::<Value>(&line) {
+                                Ok(frame) => client_reader.ingest(frame).await,
+                                Err(_) => client_reader.note_bad_line(&line),
                             }
                         }
                     }
