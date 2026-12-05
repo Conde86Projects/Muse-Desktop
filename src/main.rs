@@ -77,6 +77,14 @@ fn main() {
             }
         }
         Ok(CliMode::Gui) => {
+            // Uma janela so: duas dividiriam sessao, config e permissao do Computer Use.
+            let _lock = match muse_cowork_rs::ui::app::acquire_instance_lock() {
+                Ok(lock) => lock,
+                Err(()) => {
+                    eprintln!("O Muse Cowork ja esta aberto.");
+                    std::process::exit(3);
+                }
+            };
             let rt = Arc::new(
                 tokio::runtime::Runtime::new().expect("falha ao inicializar runtime tokio"),
             );

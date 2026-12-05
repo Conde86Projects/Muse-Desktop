@@ -94,6 +94,26 @@ fn config_file_path() -> PathBuf {
     app_data_dir().join("config.json")
 }
 
+/// Trava de instancia unica: devolve `Ok(arquivo)` (segure-o ate sair) ou `Err(())` se ja ha outra
+/// janela aberta. Qualquer outro problema com o arquivo nao impede o app de abrir.
+pub fn acquire_instance_lock() -> Result<Option<std::fs::File>, ()> {
+    let dir = app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(file) = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("app.lock"))
+    else {
+        return Ok(None);
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(()),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Um arquivo por instancia do app: duas janelas nao se desligam mutuamente.
 pub fn level_state_file_path() -> PathBuf {
     app_data_dir().join(format!("computer_use_level_{}.txt", std::process::id()))
@@ -172,14 +192,17 @@ fn load_config() -> AppConfig {
 
 /// Grava em arquivo temporario e renomeia: uma queda no meio nao deixa o config cortado.
 fn save_config(cfg: &AppConfig) -> Result<(), String> {
-    let path = config_file_path();
+    save_config_to(&config_file_path(), cfg)
+}
+
+fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 fn write_level_file(path: &Path, level: SafetyLevel) -> Result<(), String> {
@@ -887,6 +910,8 @@ pub struct MuseCoworkApp {
     /// Reconexao automatica: tentativas seguidas e quando tentar de novo.
     retries: u32,
     retry_at: Option<Instant>,
+    /// Desde quando o host atual esta de pe; so depois de `STABLE_HOST` o contador de falhas zera.
+    connected_at: Option<Instant>,
     act_confirmed_this_session: bool,
     pending_act_dialog: bool,
     settings_open: bool,
@@ -946,6 +971,7 @@ impl MuseCoworkApp {
             agent_active,
             retries: 0,
             retry_at: None,
+            connected_at: None,
             act_confirmed_this_session: false,
             pending_act_dialog: false,
             settings_open: false,
@@ -1038,8 +1064,8 @@ impl MuseCoworkApp {
                     sessions,
                 } => {
                     self.connecting = false;
-                    self.retries = 0;
                     self.retry_at = None;
+                    self.connected_at = Some(Instant::now());
                     self.status_line = format!(
                         "Conectado: {} {} ({workspace})",
                         host.info.server_name, host.info.server_version
@@ -1074,11 +1100,7 @@ impl MuseCoworkApp {
                 }
                 AsyncMsg::HostError(e) => {
                     self.connecting = false;
-                    if self.retries < MAX_RECONNECTS {
-                        self.retry_at =
-                            Some(Instant::now() + Duration::from_secs(2u64 << self.retries));
-                        self.retries += 1;
-                    }
+                    self.schedule_reconnect();
                     self.banner_error = Some(e);
                     self.status_line = "Erro no host".to_string();
                 }
@@ -1614,6 +1636,14 @@ impl MuseCoworkApp {
         });
     }
 
+    /// Agenda a proxima tentativa com espera crescente; passou do limite, desiste ate o usuario agir.
+    fn schedule_reconnect(&mut self) {
+        if let Some(wait) = reconnect_delay(self.retries) {
+            self.retry_at = Some(Instant::now() + wait);
+            self.retries += 1;
+        }
+    }
+
     fn persist_config(&mut self) {
         if let Err(e) = save_config(&self.config) {
             self.banner_error = Some(format!("Não consegui salvar as configurações: {e}"));
@@ -1997,6 +2027,12 @@ impl MuseCoworkApp {
             }
         });
         if let Some(id) = open_session {
+            // Guarda so a sessao nova, a anterior e as que rodam; o resto recarrega ao voltar.
+            let previous = self.active_session_id.clone();
+            let running = self.chat.running_sessions.clone();
+            self.chat.entries_by_session.retain(|sid, _| {
+                *sid == id || previous.as_ref() == Some(sid) || running.contains(sid)
+            });
             self.active_session_id = Some(id.clone());
             self.load_session(id);
         }
@@ -2718,6 +2754,9 @@ impl eframe::App for MuseCoworkApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_async_messages();
+        if self.retries > 0 && self.connected_at.is_some_and(|t| t.elapsed() >= STABLE_HOST) {
+            self.retries = 0;
+        }
         // Borda azul pulsando enquanto o agente usa a tela (a tarefa de fundo confere o arquivo).
         if self.config.computer_use_level != SafetyLevel::Off
             && self.agent_active.load(Ordering::Relaxed)
@@ -2730,15 +2769,18 @@ impl eframe::App for MuseCoworkApp {
                 let ok = self.host.as_ref().is_some_and(|h| h.is_alive())
                     && self.host_workspace.as_deref() == Some(proj.as_str());
                 if !ok {
-                    let dropped = self.host.as_ref().is_some_and(|h| !h.is_alive())
-                        && self.retries < MAX_RECONNECTS;
+                    let dropped = self.host.as_ref().is_some_and(|h| !h.is_alive());
+                    if dropped {
+                        // Host caiu: solta o morto e agenda a volta com espera, sem loop apertado.
+                        self.host = None;
+                        self.poller = None;
+                        self.connected_at = None;
+                        self.schedule_reconnect();
+                    }
                     let retry_due = self.retry_at.is_some_and(|t| Instant::now() >= t);
-                    if self.auto_connect || dropped || retry_due {
+                    if self.auto_connect || retry_due {
                         self.auto_connect = false;
                         self.retry_at = None;
-                        if dropped {
-                            self.retries += 1;
-                        }
                         self.connect_host(proj);
                     }
                 }
@@ -3003,6 +3045,13 @@ fn group_sessions<'a>(
 const AGENT_ACTIVE_WINDOW_MS: u128 = 4_000;
 /// Tentativas seguidas de reconectar o host sozinho (espera 2 s, 4 s, 8 s, ...).
 const MAX_RECONNECTS: u32 = 5;
+/// Host de pe por este tempo conta como estavel: so entao o contador de falhas volta a zero.
+const STABLE_HOST: Duration = Duration::from_secs(30);
+
+/// Espera antes da tentativa `retries` (2 s, 4 s, 8 s...); `None` quando o limite acabou.
+fn reconnect_delay(retries: u32) -> Option<Duration> {
+    (retries < MAX_RECONNECTS).then(|| Duration::from_secs(2u64 << retries))
+}
 
 /// Aviso de que o agente esta vendo ou controlando a tela: quatro faixas azuis nas bordas
 /// (a de cima leva o texto), sempre no topo, sem foco e deixando o mouse passar. Sao janelas
@@ -3130,6 +3179,30 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reconnect_delay_grows_and_gives_up_after_the_limit() {
+        use std::time::Duration;
+        assert_eq!(super::reconnect_delay(0), Some(Duration::from_secs(2)));
+        assert_eq!(super::reconnect_delay(1), Some(Duration::from_secs(4)));
+        assert_eq!(super::reconnect_delay(4), Some(Duration::from_secs(32)));
+        assert_eq!(super::reconnect_delay(super::MAX_RECONNECTS), None);
+    }
+
+    #[test]
+    fn save_config_writes_whole_file_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("muse-cfg-{}", uuid::Uuid::now_v7()));
+        let path = dir.join("config.json");
+        let mut cfg = super::AppConfig::default();
+        cfg.projects = vec!["C:/a".into()];
+        super::save_config_to(&path, &cfg).unwrap();
+        super::save_config_to(&path, &cfg).unwrap(); // sobrescrever tambem funciona
+        let back: super::AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.projects, vec!["C:/a".to_string()]);
+        assert!(!path.with_extension("json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]
