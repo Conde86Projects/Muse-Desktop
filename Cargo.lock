@@ -1983,6 +1983,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "uuid",
+ "windows 0.59.0",
  "xcap",
 ]
 
