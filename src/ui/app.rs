@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,21 +19,35 @@ use crate::protocol::muse_rpc::{
     UiEvent, UserInputQuestion, MAX_OUTPUT_LENGTH_BYTES,
 };
 
-// Monocromatico claro: tela branca, barra lateral off-white, tinta quase preta.
-// Cor so para significado (estado, erro, aviso), em tons escuros que passam 4.5:1 no branco.
-const BG_ROOT: egui::Color32 = egui::Color32::from_rgb(0xff, 0xff, 0xff);
-const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(0xf7, 0xf6, 0xf3);
-const BG_ELEVATED: egui::Color32 = egui::Color32::from_rgb(0xff, 0xff, 0xff);
+// Monocromatico, claro ou escuro. Cor so para significado (estado, erro, aviso), em tons que
+// passam 4.5:1 sobre o fundo do tema. O tema vive num atomico para as funcoes de cor
+// nao precisarem de contexto.
+static DARK_THEME: AtomicBool = AtomicBool::new(false);
+
+fn pick(light: (u8, u8, u8), dark: (u8, u8, u8)) -> egui::Color32 {
+    let (r, g, b) = if DARK_THEME.load(Ordering::Relaxed) { dark } else { light };
+    egui::Color32::from_rgb(r, g, b)
+}
+
+fn bg_root() -> egui::Color32 { pick((0xff, 0xff, 0xff), (0x0b, 0x0b, 0x0c)) }
+fn bg_panel() -> egui::Color32 { pick((0xf7, 0xf6, 0xf3), (0x13, 0x13, 0x14)) }
+fn bg_elevated() -> egui::Color32 { pick((0xff, 0xff, 0xff), (0x1a, 0x1a, 0x1c)) }
 /// Borda de campos e botoes: 3:1 ou mais contra os paineis (a subtle e so decorativa).
-const BORDER_CONTROL: egui::Color32 = egui::Color32::from_rgb(0x8c, 0x8c, 0x88);
-const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(0xe5, 0xe4, 0xe0);
-const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0x11, 0x11, 0x11);
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(0x6b, 0x6b, 0x67);
-/// Tinta principal: botoes primarios (texto branco) e titulos.
-const ACCENT_INK: egui::Color32 = egui::Color32::from_rgb(0x11, 0x11, 0x11);
-const ACCENT_EMERALD: egui::Color32 = egui::Color32::from_rgb(0x34, 0x65, 0x38);
-const DANGER_RED: egui::Color32 = egui::Color32::from_rgb(0x9f, 0x2f, 0x2d);
-const WARN_AMBER: egui::Color32 = egui::Color32::from_rgb(0x95, 0x64, 0x00);
+fn border_control() -> egui::Color32 { pick((0x8c, 0x8c, 0x88), (0x80, 0x80, 0x84)) }
+fn border_subtle() -> egui::Color32 { pick((0xe5, 0xe4, 0xe0), (0x2a, 0x2a, 0x2d)) }
+fn text_primary() -> egui::Color32 { pick((0x11, 0x11, 0x11), (0xee, 0xee, 0xef)) }
+fn text_muted() -> egui::Color32 { pick((0x6b, 0x6b, 0x67), (0xa1, 0xa1, 0xa6)) }
+/// Tinta principal: botoes primarios (texto na cor do fundo) e titulos.
+fn accent_ink() -> egui::Color32 { pick((0x11, 0x11, 0x11), (0xee, 0xee, 0xef)) }
+fn accent_emerald() -> egui::Color32 { pick((0x34, 0x65, 0x38), (0x6f, 0xcf, 0x8a)) }
+fn danger_red() -> egui::Color32 { pick((0x9f, 0x2f, 0x2d), (0xf2, 0x8b, 0x82)) }
+fn warn_amber() -> egui::Color32 { pick((0x95, 0x64, 0x00), (0xe3, 0xb3, 0x41)) }
+fn danger_tint() -> egui::Color32 { pick((0xfd, 0xeb, 0xec), (0x2a, 0x15, 0x17)) }
+fn hover_fill() -> egui::Color32 { pick((0xef, 0xee, 0xea), (0x24, 0x24, 0x27)) }
+fn press_fill() -> egui::Color32 { pick((0xe3, 0xe2, 0xde), (0x2e, 0x2e, 0x32)) }
+
+/// Largura maxima do conteudo central (conversa e campo de mensagem).
+const CONTENT_MAX_W: f32 = 760.0;
 
 const APPROVAL_SUMMARY_MAX_CHARS: usize = 200;
 const TOOL_OUTPUT_PREVIEW_CHARS: usize = 600;
@@ -43,6 +58,8 @@ pub struct AppConfig {
     pub projects: Vec<String>,
     pub muse_binary: String,
     pub computer_use_level: SafetyLevel,
+    #[serde(default)]
+    pub dark_theme: bool,
 }
 
 impl Default for AppConfig {
@@ -51,6 +68,7 @@ impl Default for AppConfig {
             projects: Vec::new(),
             muse_binary: default_muse_binary().to_string(),
             computer_use_level: SafetyLevel::ObserveOnly,
+            dark_theme: false,
         }
     }
 }
@@ -603,6 +621,7 @@ pub struct MuseCoworkApp {
     level_file: PathBuf,
     act_confirmed_this_session: bool,
     pending_act_dialog: bool,
+    settings_open: bool,
 
     selected_project: Option<String>,
     new_project_input: String,
@@ -629,9 +648,8 @@ pub struct MuseCoworkApp {
 
 impl MuseCoworkApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>) -> Self {
-        apply_high_contrast_dark_theme(&cc.egui_ctx);
-
         let config = load_config();
+        apply_theme(&cc.egui_ctx, config.dark_theme);
         let level_file = level_state_file_path();
         let _ = write_level_file(&level_file, config.computer_use_level);
         let selected_project = config.projects.first().cloned();
@@ -643,6 +661,7 @@ impl MuseCoworkApp {
             level_file,
             act_confirmed_this_session: false,
             pending_act_dialog: false,
+            settings_open: false,
             selected_project,
             new_project_input: String::new(),
             isolate_worktree: false,
@@ -1134,164 +1153,127 @@ impl MuseCoworkApp {
         }
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top_bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE)),
-            )
+    /// Ajustes tecnicos (binario, nivel de Computer Use, aprovacao, tema, host) ficam aqui,
+    /// fora da tela principal.
+    fn render_settings(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Configuracoes")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(420.0)
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("Muse Cowork")
-                            .strong()
-                            .size(16.0)
-                            .color(ACCENT_INK),
-                    );
-                    ui.separator();
+                ui.spacing_mut().item_spacing.y = 8.0;
 
-                    // Nivel de Computer Use
-                    ui.label(egui::RichText::new("Computer Use:").color(TEXT_MUTED));
-                    let current_level = self.config.computer_use_level;
-                    egui::ComboBox::from_id_salt("computer_use_level_combo")
-                        .selected_text(current_level.label_pt())
-                        .show_ui(ui, |ui| {
-                            for candidate in [
-                                SafetyLevel::Off,
-                                SafetyLevel::ObserveOnly,
-                                SafetyLevel::ObserveAndAct,
-                            ] {
-                                if ui
-                                    .selectable_label(
-                                        current_level == candidate,
-                                        candidate.label_pt(),
-                                    )
-                                    .clicked()
-                                    && candidate != current_level
+                section_label(ui, "Aparencia");
+                let mut dark = self.config.dark_theme;
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut dark, false, "Claro");
+                    ui.selectable_value(&mut dark, true, "Escuro");
+                });
+                if dark != self.config.dark_theme {
+                    self.config.dark_theme = dark;
+                    apply_theme(ctx, dark);
+                    save_config(&self.config);
+                }
+
+                ui.add_space(6.0);
+                section_label(ui, "Computer Use");
+                let current_level = self.config.computer_use_level;
+                egui::ComboBox::from_id_salt("computer_use_level_combo")
+                    .selected_text(current_level.label_pt())
+                    .show_ui(ui, |ui| {
+                        for candidate in [
+                            SafetyLevel::Off,
+                            SafetyLevel::ObserveOnly,
+                            SafetyLevel::ObserveAndAct,
+                        ] {
+                            if ui
+                                .selectable_label(current_level == candidate, candidate.label_pt())
+                                .clicked()
+                                && candidate != current_level
+                            {
+                                if candidate == SafetyLevel::ObserveAndAct
+                                    && !self.act_confirmed_this_session
                                 {
-                                    if candidate == SafetyLevel::ObserveAndAct
-                                        && !self.act_confirmed_this_session
-                                    {
-                                        self.pending_act_dialog = true;
-                                    } else {
-                                        self.apply_computer_use_level(candidate);
-                                    }
-                                }
-                            }
-                        });
-
-                    ui.separator();
-
-                    // Modo de aprovacao
-                    ui.label(egui::RichText::new("Aprovacao:").color(TEXT_MUTED));
-                    let prev_mode = self.approval_mode.clone();
-                    egui::ComboBox::from_id_salt("approval_mode_combo")
-                        .selected_text(&self.approval_mode)
-                        .show_ui(ui, |ui| {
-                            for m in ["ask", "workspace", "yolo"] {
-                                ui.selectable_value(&mut self.approval_mode, m.to_string(), m);
-                            }
-                        });
-                    if self.approval_mode != prev_mode {
-                        if let (Some(host), Some(sid)) =
-                            (self.host.clone(), self.active_session_id.clone())
-                        {
-                            let mode = self.approval_mode.clone();
-                            let tx = self.tx.clone();
-                            self.rt.spawn(async move {
-                                if let Err(e) = host.set_approval_mode(&sid, &mode).await {
-                                    let _ = tx.send(AsyncMsg::SendError(format!(
-                                        "setApprovalMode falhou: {e}"
-                                    )));
+                                    self.pending_act_dialog = true;
                                 } else {
-                                    let _ = tx.send(AsyncMsg::StatusNotice(format!(
-                                        "Modo de aprovacao alterado para '{mode}'"
-                                    )));
+                                    self.apply_computer_use_level(candidate);
                                 }
-                            });
-                        }
-                    }
-
-                    ui.separator();
-
-                    // Indicador de host
-                    let connected = self.host.as_ref().is_some_and(|h| h.is_alive());
-                    let dot_color = if connected {
-                        ACCENT_EMERALD
-                    } else {
-                        DANGER_RED
-                    };
-                    let host_label = if connected {
-                        "Host conectado"
-                    } else {
-                        "Host desconectado"
-                    };
-                    ui.colored_label(dot_color, format!("● {host_label}"));
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let kill_btn = egui::Button::new(
-                            egui::RichText::new("Matar host").color(TEXT_PRIMARY),
-                        )
-                        .fill(BG_ELEVATED)
-                        .stroke(egui::Stroke::new(1.0_f32, WARN_AMBER));
-                        if ui.add_enabled(self.host.is_some(), kill_btn).clicked() {
-                            self.kill_host();
-                        }
-
-                        let active_stopping = self
-                            .active_session_id
-                            .as_ref()
-                            .is_some_and(|sid| self.chat.stopping_sessions.contains(sid));
-                        let stop_text = if active_stopping {
-                            "Parando..."
-                        } else {
-                            "Parar (Esc)"
-                        };
-                        let stop_btn = egui::Button::new(
-                            egui::RichText::new(stop_text)
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(DANGER_RED);
-                        if ui
-                            .add_enabled(self.active_session_id.is_some() && connected, stop_btn)
-                            .clicked()
-                        {
-                            self.trigger_interrupt();
+                            }
                         }
                     });
-                });
-            });
-    }
 
-    fn render_sidebar(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("sidebar")
-            .default_width(270.0)
-            .min_width(220.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_PANEL)
-                    .inner_margin(egui::Margin::same(10))
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE)),
-            )
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new("Binario muse").strong().color(ACCENT_INK));
+                ui.add_space(6.0);
+                section_label(ui, "Aprovacao de ferramentas");
+                let prev_mode = self.approval_mode.clone();
+                egui::ComboBox::from_id_salt("approval_mode_combo")
+                    .selected_text(&self.approval_mode)
+                    .show_ui(ui, |ui| {
+                        for m in ["ask", "workspace", "yolo"] {
+                            ui.selectable_value(&mut self.approval_mode, m.to_string(), m);
+                        }
+                    });
+                if self.approval_mode != prev_mode {
+                    if let (Some(host), Some(sid)) =
+                        (self.host.clone(), self.active_session_id.clone())
+                    {
+                        let mode = self.approval_mode.clone();
+                        let tx = self.tx.clone();
+                        self.rt.spawn(async move {
+                            if let Err(e) = host.set_approval_mode(&sid, &mode).await {
+                                let _ = tx.send(AsyncMsg::SendError(format!(
+                                    "setApprovalMode falhou: {e}"
+                                )));
+                            } else {
+                                let _ = tx.send(AsyncMsg::StatusNotice(format!(
+                                    "Modo de aprovacao alterado para '{mode}'"
+                                )));
+                            }
+                        });
+                    }
+                }
+
+                ui.add_space(6.0);
+                section_label(ui, "Programa muse");
                 let bin_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.config.muse_binary)
+                        .desired_width(f32::INFINITY)
                         .hint_text("muse ou caminho completo"),
                 );
                 if bin_resp.lost_focus() {
                     save_config(&self.config);
                 }
+                ui.checkbox(&mut self.isolate_worktree, "Isolar cada sessao em git worktree");
 
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Projetos").strong().color(ACCENT_INK));
+                ui.add_space(6.0);
+                section_label(ui, "Projetos");
+                let mut remove: Option<String> = None;
+                for proj in self.config.projects.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(&proj);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Remover").clicked() {
+                                remove = Some(proj.clone());
+                            }
+                        });
+                    });
+                }
+                if let Some(p) = remove {
+                    self.config.projects.retain(|x| x != &p);
+                    if self.selected_project.as_deref() == Some(p.as_str()) {
+                        self.selected_project = self.config.projects.first().cloned();
+                    }
+                    save_config(&self.config);
+                }
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_project_input)
-                            .desired_width(160.0)
+                            .desired_width(280.0)
                             .hint_text("Caminho da pasta..."),
                     );
                     if ui.button("Adicionar").clicked() {
@@ -1305,93 +1287,190 @@ impl MuseCoworkApp {
                     }
                 });
 
-                ui.add_space(4.0);
-                let projects = self.config.projects.clone();
-                for proj in projects {
-                    let selected = self.selected_project.as_deref() == Some(proj.as_str());
-                    if ui.selectable_label(selected, &proj).clicked() {
-                        self.selected_project = Some(proj.clone());
-                    }
-                }
-
                 ui.add_space(6.0);
-                if let Some(proj) = self.selected_project.clone() {
-                    let connect_label = if self.host_workspace.as_deref() == Some(proj.as_str())
-                        && self.host.as_ref().is_some_and(|h| h.is_alive())
-                    {
-                        "Reconectar host"
-                    } else {
-                        "Conectar host"
-                    };
+                section_label(ui, "Host");
+                let connected = self.host.as_ref().is_some_and(|h| h.is_alive());
+                ui.horizontal(|ui| {
+                    status_dot(ui, connected);
+                    ui.label(if connected { "Conectado" } else { "Desconectado" });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let kill_btn = egui::Button::new("Encerrar host");
+                        if ui.add_enabled(self.host.is_some(), kill_btn).clicked() {
+                            self.kill_host();
+                        }
+                    });
+                });
+            });
+        self.settings_open = open;
+    }
+
+    fn render_sidebar(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("sidebar")
+            .default_width(260.0)
+            .min_width(220.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(bg_panel())
+                    .inner_margin(egui::Margin::symmetric(14, 16)),
+            )
+            .show(ctx, |ui| {
+                let connected = self.host.as_ref().is_some_and(|h| h.is_alive());
+
+                // Rodape fixo: configuracoes e estado do host.
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, connected);
+                        ui.label(
+                            egui::RichText::new(if connected {
+                                "Host conectado"
+                            } else {
+                                "Host desconectado"
+                            })
+                            .small()
+                            .color(text_muted()),
+                        );
+                    });
                     if ui
                         .add(
-                            egui::Button::new(
-                                egui::RichText::new(connect_label).color(BG_ROOT).strong(),
-                            )
-                            .fill(ACCENT_INK),
+                            egui::Button::new("Configuracoes")
+                                .frame(false)
+                                .min_size(egui::vec2(ui.available_width(), 30.0)),
                         )
                         .clicked()
                     {
-                        self.connect_host(proj);
+                        self.settings_open = true;
                     }
-                }
+                    ui.add_space(4.0);
+                    ui.separator();
 
-                ui.separator();
-
-                ui.checkbox(&mut self.isolate_worktree, "Isolar em git worktree");
-                if ui
-                    .add_enabled(
-                        self.host.is_some() && self.selected_project.is_some(),
-                        egui::Button::new(
-                            egui::RichText::new("+ Nova sessao").color(BG_ROOT).strong(),
-                        )
-                        .fill(ACCENT_EMERALD),
-                    )
-                    .clicked()
-                {
-                    self.start_new_session();
-                }
-
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Sessoes").strong().color(ACCENT_INK));
-                let has_worktree = self
-                    .active_session_id
-                    .as_ref()
-                    .is_some_and(|id| {
-                        self.session_moved_roots.contains_key(id) && !self.chat.is_running(id)
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        self.render_sidebar_body(ui, connected);
                     });
-                if has_worktree && ui.button("Remover worktree da sessao").clicked() {
-                    self.remove_active_worktree();
-                }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let sessions = self.sessions.clone();
-                    for s in sessions {
-                        let is_active =
-                            self.active_session_id.as_deref() == Some(s.session_id.as_str());
-                        let prefix = if s.running { "● " } else { "○ " };
-                        let label = format!("{prefix}{}", s.title);
-                        if ui.selectable_label(is_active, label).clicked() {
-                            self.active_session_id = Some(s.session_id.clone());
-                            self.load_session(s.session_id.clone());
-                        }
-                    }
                 });
             });
     }
 
+    fn render_sidebar_body(&mut self, ui: &mut egui::Ui, connected: bool) {
+        // Marca
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 7.0, accent_ink());
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "M",
+                egui::FontId::proportional(15.0),
+                bg_root(),
+            );
+            ui.label(egui::RichText::new("Muse").size(18.0).strong());
+        });
+        ui.add_space(14.0);
+
+        // Projeto + acao principal
+        let width = ui.available_width();
+        if self.config.projects.is_empty() {
+            ui.label(egui::RichText::new("Nenhum projeto ainda.").color(text_muted()));
+            if ui
+                .add(egui::Button::new("Adicionar projeto").min_size(egui::vec2(width, 32.0)))
+                .clicked()
+            {
+                self.settings_open = true;
+            }
+        } else {
+            let selected_text = self
+                .selected_project
+                .as_deref()
+                .map(project_name)
+                .unwrap_or_else(|| "Escolher projeto".to_string());
+            egui::ComboBox::from_id_salt("project_combo")
+                .selected_text(selected_text)
+                .width(width - 8.0)
+                .show_ui(ui, |ui| {
+                    for proj in self.config.projects.clone() {
+                        let sel = self.selected_project.as_deref() == Some(proj.as_str());
+                        if ui.selectable_label(sel, project_name(&proj)).clicked() {
+                            self.selected_project = Some(proj);
+                        }
+                    }
+                });
+            ui.add_space(6.0);
+
+            let same_workspace = self.selected_project.is_some()
+                && self.host_workspace == self.selected_project
+                && connected;
+            let (label, enabled) = if same_workspace {
+                ("+ Nova sessao", true)
+            } else {
+                ("Conectar", self.selected_project.is_some())
+            };
+            let btn = egui::Button::new(egui::RichText::new(label).color(bg_root()).strong())
+                .fill(accent_ink())
+                .min_size(egui::vec2(width, 34.0));
+            if ui.add_enabled(enabled, btn).clicked() {
+                if same_workspace {
+                    self.start_new_session();
+                } else if let Some(proj) = self.selected_project.clone() {
+                    self.connect_host(proj);
+                }
+            }
+        }
+
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Sessoes").strong().size(15.0));
+            ui.label(
+                egui::RichText::new(self.sessions.len().to_string())
+                    .small()
+                    .color(text_muted()),
+            );
+        });
+        ui.add_space(4.0);
+
+        let has_worktree = self.active_session_id.as_ref().is_some_and(|id| {
+            self.session_moved_roots.contains_key(id) && !self.chat.is_running(id)
+        });
+        if has_worktree && ui.button("Remover worktree da sessao").clicked() {
+            self.remove_active_worktree();
+        }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if self.sessions.is_empty() {
+                ui.label(egui::RichText::new("Nenhuma sessao.").small().color(text_muted()));
+            }
+            for s in self.sessions.clone() {
+                let is_active = self.active_session_id.as_deref() == Some(s.session_id.as_str());
+                let label = if s.running { format!("{}  (em andamento)", s.title) } else { s.title.clone() };
+                let resp = ui.add_sized(
+                    [ui.available_width(), 28.0],
+                    egui::SelectableLabel::new(is_active, label),
+                );
+                if resp.clicked() {
+                    self.active_session_id = Some(s.session_id.clone());
+                    self.load_session(s.session_id.clone());
+                }
+            }
+        });
+    }
+
     fn render_center(&mut self, ctx: &egui::Context) {
+        // Coluna central de largura fixa, como nos apps de chat: sobra vira margem.
+        let side = ((ctx.available_rect().width() - CONTENT_MAX_W) / 2.0).clamp(24.0, 400.0);
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_ROOT).inner_margin(egui::Margin::same(12)))
+            .frame(
+                egui::Frame::new()
+                    .fill(bg_root())
+                    .inner_margin(egui::Margin { left: side as i8, right: side as i8, top: 20, bottom: 16 }),
+            )
             .show(ctx, |ui| {
                 if let Some(err) = self.banner_error.clone() {
                     egui::Frame::new()
-                        .fill(egui::Color32::from_rgb(0x3b, 0x16, 0x1a))
-                        .stroke(egui::Stroke::new(1.0_f32, DANGER_RED))
+                        .fill(danger_tint())
+                        .stroke(egui::Stroke::new(1.0_f32, danger_red()))
                         .inner_margin(egui::Margin::same(8))
                         .corner_radius(4.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.colored_label(DANGER_RED, err);
+                                ui.colored_label(danger_red(), err);
                                 if ui.small_button("Fechar").clicked() {
                                     self.banner_error = None;
                                 }
@@ -1400,12 +1479,9 @@ impl MuseCoworkApp {
                     ui.add_space(6.0);
                 }
 
-                ui.label(egui::RichText::new(&self.status_line).small().color(TEXT_MUTED));
-                ui.add_space(6.0);
-
                 // Area de mensagens + cards
                 let active_sid = self.active_session_id.clone();
-                let available_h = (ui.available_height() - 105.0).max(120.0);
+                let available_h = (ui.available_height() - 130.0).max(120.0);
 
                 egui::ScrollArea::vertical()
                     .max_height(available_h)
@@ -1422,8 +1498,8 @@ impl MuseCoworkApp {
                                 match entry {
                                     ChatEntry::User { text } => {
                                         egui::Frame::new()
-                                            .fill(BG_ELEVATED)
-                                            .stroke(egui::Stroke::new(1.0_f32, ACCENT_INK))
+                                            .fill(bg_elevated())
+                                            .stroke(egui::Stroke::new(1.0_f32, accent_ink()))
                                             .corner_radius(4.0)
                                             .inner_margin(egui::Margin::same(8))
                                             .show(ui, |ui| {
@@ -1431,15 +1507,15 @@ impl MuseCoworkApp {
                                                     egui::RichText::new("Voce")
                                                         .small()
                                                         .strong()
-                                                        .color(ACCENT_INK),
+                                                        .color(accent_ink()),
                                                 );
                                                 ui.label(text);
                                             });
                                     }
                                     ChatEntry::Assistant { text, .. } => {
                                         egui::Frame::new()
-                                            .fill(BG_PANEL)
-                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .fill(bg_panel())
+                                            .stroke(egui::Stroke::new(1.0_f32, border_subtle()))
                                             .corner_radius(4.0)
                                             .inner_margin(egui::Margin::same(8))
                                             .show(ui, |ui| {
@@ -1447,7 +1523,7 @@ impl MuseCoworkApp {
                                                     egui::RichText::new("Muse")
                                                         .small()
                                                         .strong()
-                                                        .color(ACCENT_EMERALD),
+                                                        .color(accent_emerald()),
                                                 );
                                                 ui.label(text);
                                             });
@@ -1458,7 +1534,7 @@ impl MuseCoworkApp {
                                         open,
                                     } => {
                                         egui::CollapsingHeader::new(
-                                            egui::RichText::new("Raciocinio").color(TEXT_MUTED),
+                                            egui::RichText::new("Raciocinio").color(text_muted()),
                                         )
                                         // O id muda quando o item fecha: o estado reinicia (fechado)
                                         // e depois o usuario abre/fecha livremente.
@@ -1468,7 +1544,7 @@ impl MuseCoworkApp {
                                             ui.label(
                                                 egui::RichText::new(text)
                                                     .monospace()
-                                                    .color(TEXT_MUTED),
+                                                    .color(text_muted()),
                                             );
                                         });
                                     }
@@ -1480,8 +1556,8 @@ impl MuseCoworkApp {
                                         has_more,
                                     } => {
                                         egui::Frame::new()
-                                            .fill(BG_PANEL)
-                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .fill(bg_panel())
+                                            .stroke(egui::Stroke::new(1.0_f32, border_subtle()))
                                             .corner_radius(4.0)
                                             .inner_margin(egui::Margin::same(8))
                                             .show(ui, |ui| {
@@ -1490,7 +1566,7 @@ impl MuseCoworkApp {
                                                         "Saida da ferramenta ({item_id})"
                                                     ))
                                                     .small()
-                                                    .color(WARN_AMBER),
+                                                    .color(warn_amber()),
                                                 );
                                                 let preview = if *loaded_bytes > 0 {
                                                     text.clone()
@@ -1548,7 +1624,7 @@ impl MuseCoworkApp {
                                             });
                                     }
                                     ChatEntry::SystemNotice { text } => {
-                                        ui.colored_label(WARN_AMBER, text);
+                                        ui.colored_label(warn_amber(), text);
                                     }
                                 }
                                 ui.add_space(6.0);
@@ -1560,50 +1636,102 @@ impl MuseCoworkApp {
                             // Cards de userInput da sessao ativa
                             self.render_input_cards(ui, sid);
                         } else {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Adicione um projeto na barra lateral, conecte o host `muse` e inicie uma sessao.",
-                                )
-                                .color(TEXT_MUTED),
-                            );
+                            ui.add_space((available_h * 0.28).max(24.0));
+                            ui.vertical_centered(|ui| {
+                                let (rect, _) = ui
+                                    .allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                                ui.painter().rect_filled(rect, 12.0, accent_ink());
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "M",
+                                    egui::FontId::proportional(28.0),
+                                    bg_root(),
+                                );
+                                ui.add_space(14.0);
+                                ui.label(egui::RichText::new("Feito para pensar.").size(34.0).strong());
+                                ui.label(
+                                    egui::RichText::new("Pensado para ajudar.")
+                                        .size(34.0)
+                                        .strong()
+                                        .color(text_muted()),
+                                );
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Escolha um projeto na barra lateral, conecte e inicie uma sessao.",
+                                    )
+                                    .color(text_muted()),
+                                );
+                            });
                         }
                     });
 
                 ui.add_space(8.0);
 
                 // Composer multilinha (Enter envia, Shift+Enter quebra linha)
+                let active_sid = self.active_session_id.clone();
                 let has_session =
-                    self.active_session_id.is_some() && self.host.as_ref().is_some_and(|h| h.is_alive());
+                    active_sid.is_some() && self.host.as_ref().is_some_and(|h| h.is_alive());
+                let running = active_sid.as_deref().is_some_and(|s| self.chat.is_running(s));
+                let stopping = active_sid
+                    .as_ref()
+                    .is_some_and(|sid| self.chat.stopping_sessions.contains(sid));
                 let send_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
 
-                ui.horizontal(|ui| {
-                    let edit = ui.add_enabled(
-                        has_session,
-                        egui::TextEdit::multiline(&mut self.composer_text)
-                            .desired_rows(3)
-                            .desired_width(ui.available_width() - 90.0)
-                            .hint_text("Digite sua mensagem (Enter envia, Shift+Enter quebra linha)..."),
-                    );
-                    if edit.has_focus() && send_pressed {
-                        self.composer_text = self.composer_text.trim_end_matches('\n').to_string();
-                        self.send_composer();
-                    }
-                    if ui
-                        .add_enabled(
-                            has_session && !self.composer_text.trim().is_empty(),
-                            egui::Button::new(
-                                egui::RichText::new("Enviar").color(BG_ROOT).strong(),
-                            )
-                            .fill(ACCENT_INK),
-                        )
-                        .clicked()
-                    {
-                        self.send_composer();
-                    }
-                });
+                egui::Frame::new()
+                    .fill(bg_elevated())
+                    .stroke(egui::Stroke::new(1.0_f32, border_control()))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        let edit = ui.add_enabled(
+                            has_session,
+                            egui::TextEdit::multiline(&mut self.composer_text)
+                                .frame(false)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Digite sua mensagem (Enter envia, Shift+Enter quebra linha)"),
+                        );
+                        if edit.has_focus() && send_pressed {
+                            self.composer_text =
+                                self.composer_text.trim_end_matches('\n').to_string();
+                            self.send_composer();
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&self.status_line).small().color(text_muted()),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if running {
+                                    let label = if stopping { "Parando..." } else { "Parar (Esc)" };
+                                    let stop = egui::Button::new(
+                                        egui::RichText::new(label).color(bg_root()).strong(),
+                                    )
+                                    .fill(danger_red())
+                                    .min_size(egui::vec2(96.0, 30.0));
+                                    if ui.add_enabled(!stopping, stop).clicked() {
+                                        self.trigger_interrupt();
+                                    }
+                                } else if ui
+                                    .add_enabled(
+                                        has_session && !self.composer_text.trim().is_empty(),
+                                        egui::Button::new(
+                                            egui::RichText::new("Enviar").color(bg_root()).strong(),
+                                        )
+                                        .fill(accent_ink())
+                                        .min_size(egui::vec2(72.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.send_composer();
+                                }
+                            });
+                        });
+                    });
             });
     }
-
     fn render_approval_cards(&mut self, ui: &mut egui::Ui, active_sid: &str) {
         let mut clicked: Option<(String, String, String, Value)> = None;
         for card in self
@@ -1613,21 +1741,21 @@ impl MuseCoworkApp {
             .filter(|c| c.session_id == active_sid)
         {
             egui::Frame::new()
-                .fill(BG_ELEVATED)
-                .stroke(egui::Stroke::new(1.5_f32, WARN_AMBER))
+                .fill(bg_elevated())
+                .stroke(egui::Stroke::new(1.5_f32, warn_amber()))
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(format!("Aprovacao necessaria: {}", card.tool_name))
                             .strong()
-                            .color(WARN_AMBER),
+                            .color(warn_amber()),
                     );
                     if !card.summary.is_empty() {
                         ui.label(egui::RichText::new(&card.summary).monospace());
                     }
                     if let Some(err) = &card.error {
-                        ui.colored_label(DANGER_RED, err);
+                        ui.colored_label(danger_red(), err);
                     }
                     ui.horizontal_wrapped(|ui| {
                         for choice in &card.choices {
@@ -1673,15 +1801,15 @@ impl MuseCoworkApp {
             .filter(|c| c.session_id == active_sid)
         {
             egui::Frame::new()
-                .fill(BG_ELEVATED)
-                .stroke(egui::Stroke::new(1.5_f32, ACCENT_INK))
+                .fill(bg_elevated())
+                .stroke(egui::Stroke::new(1.5_f32, accent_ink()))
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(format!("Pergunta do agente ({})", card.tool_name))
                             .strong()
-                            .color(ACCENT_INK),
+                            .color(accent_ink()),
                     );
                     for q in &card.questions {
                         if let Some(h) = &q.header {
@@ -1715,7 +1843,7 @@ impl MuseCoworkApp {
                         ui.add_space(4.0);
                     }
                     if let Some(err) = &card.error {
-                        ui.colored_label(DANGER_RED, err);
+                        ui.colored_label(danger_red(), err);
                     }
                     if ui
                         .add_enabled(!card.busy, egui::Button::new("Enviar resposta"))
@@ -1788,10 +1916,10 @@ impl MuseCoworkApp {
                         .add(
                             egui::Button::new(
                                 egui::RichText::new("Confirmar e ativar")
-                                    .color(BG_ROOT)
+                                    .color(bg_root())
                                     .strong(),
                             )
-                            .fill(WARN_AMBER),
+                            .fill(warn_amber()),
                         )
                         .clicked()
                     {
@@ -1832,41 +1960,62 @@ impl eframe::App for MuseCoworkApp {
         }
         ctx.request_repaint_after(interval);
 
-        self.render_top_bar(ctx);
+        self.render_settings(ctx);
         self.render_sidebar(ctx);
         self.render_center(ctx);
         self.render_act_confirmation_dialog(ctx);
     }
 }
 
-fn apply_high_contrast_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::light();
-    visuals.panel_fill = BG_PANEL;
-    visuals.window_fill = BG_ROOT;
-    visuals.extreme_bg_color = BG_ROOT;
-    visuals.faint_bg_color = BG_PANEL;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.hyperlink_color = ACCENT_INK;
-    visuals.selection.bg_fill = egui::Color32::from_rgb(0xe3, 0xe2, 0xde);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_INK);
-    visuals.widgets.noninteractive.bg_fill = BG_PANEL;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_CONTROL);
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0xef, 0xee, 0xea);
-    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0xef, 0xee, 0xea);
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_INK);
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0xe3, 0xe2, 0xde);
-    visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(0xe3, 0xe2, 0xde);
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_INK);
-    visuals.window_corner_radius = egui::CornerRadius::same(8);
+fn section_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).strong());
+}
+
+fn status_dot(ui: &mut egui::Ui, on: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    let color = if on { accent_emerald() } else { text_muted() };
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+/// Ultimo componente do caminho, para nao mostrar a pasta inteira na barra lateral.
+fn project_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+        .to_string()
+}
+
+fn apply_theme(ctx: &egui::Context, dark: bool) {
+    DARK_THEME.store(dark, Ordering::Relaxed);
+    let mut visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    visuals.panel_fill = bg_panel();
+    visuals.window_fill = bg_root();
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, border_subtle());
+    visuals.extreme_bg_color = bg_root();
+    visuals.faint_bg_color = bg_panel();
+    visuals.override_text_color = Some(text_primary());
+    visuals.hyperlink_color = accent_ink();
+    visuals.selection.bg_fill = press_fill();
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent_ink());
+    visuals.widgets.noninteractive.bg_fill = bg_panel();
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border_subtle());
+    visuals.widgets.inactive.bg_fill = bg_elevated();
+    visuals.widgets.inactive.weak_bg_fill = bg_elevated();
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border_control());
+    visuals.widgets.hovered.bg_fill = hover_fill();
+    visuals.widgets.hovered.weak_bg_fill = hover_fill();
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent_ink());
+    visuals.widgets.active.bg_fill = press_fill();
+    visuals.widgets.active.weak_bg_fill = press_fill();
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent_ink());
+    visuals.window_corner_radius = egui::CornerRadius::same(12);
     for w in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,
         &mut visuals.widgets.active,
     ] {
-        w.corner_radius = egui::CornerRadius::same(6);
+        w.corner_radius = egui::CornerRadius::same(8);
     }
     visuals.window_shadow = egui::Shadow::NONE;
     visuals.popup_shadow = egui::Shadow::NONE;
@@ -1884,7 +2033,6 @@ fn apply_high_contrast_dark_theme(ctx: &egui::Context) {
         .into();
     });
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
