@@ -18,19 +18,21 @@ use crate::protocol::muse_rpc::{
     UiEvent, UserInputQuestion, MAX_OUTPUT_LENGTH_BYTES,
 };
 
-// Paleta escura de alto contraste (grafite/ardosia + ciano + esmeralda; sem roxo/indigo)
-const BG_ROOT: egui::Color32 = egui::Color32::from_rgb(0x0f, 0x13, 0x18);
-const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(0x17, 0x1c, 0x22);
-const BG_ELEVATED: egui::Color32 = egui::Color32::from_rgb(0x1f, 0x26, 0x2e);
+// Monocromatico claro: tela branca, barra lateral off-white, tinta quase preta.
+// Cor so para significado (estado, erro, aviso), em tons escuros que passam 4.5:1 no branco.
+const BG_ROOT: egui::Color32 = egui::Color32::from_rgb(0xff, 0xff, 0xff);
+const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(0xf7, 0xf6, 0xf3);
+const BG_ELEVATED: egui::Color32 = egui::Color32::from_rgb(0xff, 0xff, 0xff);
 /// Borda de campos e botoes: 3:1 ou mais contra os paineis (a subtle e so decorativa).
-const BORDER_CONTROL: egui::Color32 = egui::Color32::from_rgb(0x6b, 0x7c, 0x8f);
-const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(0x2d, 0x37, 0x42);
-const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0xe6, 0xed, 0xf3);
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(0x94, 0xa3, 0xb8);
-const ACCENT_CYAN: egui::Color32 = egui::Color32::from_rgb(0x22, 0xd3, 0xee);
-const ACCENT_EMERALD: egui::Color32 = egui::Color32::from_rgb(0x34, 0xd3, 0x99);
-const DANGER_RED: egui::Color32 = egui::Color32::from_rgb(0xef, 0x44, 0x44);
-const WARN_AMBER: egui::Color32 = egui::Color32::from_rgb(0xf5, 0x9e, 0x0b);
+const BORDER_CONTROL: egui::Color32 = egui::Color32::from_rgb(0x8c, 0x8c, 0x88);
+const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(0xe5, 0xe4, 0xe0);
+const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0x11, 0x11, 0x11);
+const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(0x6b, 0x6b, 0x67);
+/// Tinta principal: botoes primarios (texto branco) e titulos.
+const ACCENT_INK: egui::Color32 = egui::Color32::from_rgb(0x11, 0x11, 0x11);
+const ACCENT_EMERALD: egui::Color32 = egui::Color32::from_rgb(0x34, 0x65, 0x38);
+const DANGER_RED: egui::Color32 = egui::Color32::from_rgb(0x9f, 0x2f, 0x2d);
+const WARN_AMBER: egui::Color32 = egui::Color32::from_rgb(0x95, 0x64, 0x00);
 
 const APPROVAL_SUMMARY_MAX_CHARS: usize = 200;
 const TOOL_OUTPUT_PREVIEW_CHARS: usize = 600;
@@ -1143,10 +1145,10 @@ impl MuseCoworkApp {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        egui::RichText::new("MUSE COWORK")
+                        egui::RichText::new("Muse Cowork")
                             .strong()
                             .size(16.0)
-                            .color(ACCENT_CYAN),
+                            .color(ACCENT_INK),
                     );
                     ui.separator();
 
@@ -1275,7 +1277,7 @@ impl MuseCoworkApp {
                     .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("Binario muse").strong().color(ACCENT_CYAN));
+                ui.label(egui::RichText::new("Binario muse").strong().color(ACCENT_INK));
                 let bin_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.config.muse_binary)
                         .hint_text("muse ou caminho completo"),
@@ -1285,7 +1287,7 @@ impl MuseCoworkApp {
                 }
 
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("Projetos").strong().color(ACCENT_CYAN));
+                ui.label(egui::RichText::new("Projetos").strong().color(ACCENT_INK));
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_project_input)
@@ -1326,7 +1328,7 @@ impl MuseCoworkApp {
                             egui::Button::new(
                                 egui::RichText::new(connect_label).color(BG_ROOT).strong(),
                             )
-                            .fill(ACCENT_CYAN),
+                            .fill(ACCENT_INK),
                         )
                         .clicked()
                     {
@@ -1351,7 +1353,7 @@ impl MuseCoworkApp {
                 }
 
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("Sessoes").strong().color(ACCENT_CYAN));
+                ui.label(egui::RichText::new("Sessoes").strong().color(ACCENT_INK));
                 let has_worktree = self
                     .active_session_id
                     .as_ref()
@@ -1421,7 +1423,7 @@ impl MuseCoworkApp {
                                     ChatEntry::User { text } => {
                                         egui::Frame::new()
                                             .fill(BG_ELEVATED)
-                                            .stroke(egui::Stroke::new(1.0_f32, ACCENT_CYAN))
+                                            .stroke(egui::Stroke::new(1.0_f32, ACCENT_INK))
                                             .corner_radius(4.0)
                                             .inner_margin(egui::Margin::same(8))
                                             .show(ui, |ui| {
@@ -1429,7 +1431,7 @@ impl MuseCoworkApp {
                                                     egui::RichText::new("Voce")
                                                         .small()
                                                         .strong()
-                                                        .color(ACCENT_CYAN),
+                                                        .color(ACCENT_INK),
                                                 );
                                                 ui.label(text);
                                             });
@@ -1592,7 +1594,7 @@ impl MuseCoworkApp {
                             egui::Button::new(
                                 egui::RichText::new("Enviar").color(BG_ROOT).strong(),
                             )
-                            .fill(ACCENT_CYAN),
+                            .fill(ACCENT_INK),
                         )
                         .clicked()
                     {
@@ -1672,14 +1674,14 @@ impl MuseCoworkApp {
         {
             egui::Frame::new()
                 .fill(BG_ELEVATED)
-                .stroke(egui::Stroke::new(1.5_f32, ACCENT_CYAN))
+                .stroke(egui::Stroke::new(1.5_f32, ACCENT_INK))
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(format!("Pergunta do agente ({})", card.tool_name))
                             .strong()
-                            .color(ACCENT_CYAN),
+                            .color(ACCENT_INK),
                     );
                     for q in &card.questions {
                         if let Some(h) = &q.header {
@@ -1838,24 +1840,36 @@ impl eframe::App for MuseCoworkApp {
 }
 
 fn apply_high_contrast_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
+    let mut visuals = egui::Visuals::light();
     visuals.panel_fill = BG_PANEL;
-    visuals.window_fill = BG_PANEL;
+    visuals.window_fill = BG_ROOT;
     visuals.extreme_bg_color = BG_ROOT;
-    visuals.faint_bg_color = BG_ELEVATED;
+    visuals.faint_bg_color = BG_PANEL;
     visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.hyperlink_color = ACCENT_CYAN;
-    visuals.selection.bg_fill = egui::Color32::from_rgb(0x13, 0x4e, 0x4a);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_CYAN);
+    visuals.hyperlink_color = ACCENT_INK;
+    visuals.selection.bg_fill = egui::Color32::from_rgb(0xe3, 0xe2, 0xde);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_INK);
     visuals.widgets.noninteractive.bg_fill = BG_PANEL;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.inactive.bg_fill = BG_ELEVATED;
+    visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_CONTROL);
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x27, 0x31, 0x3b);
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_CYAN);
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0x16, 0x4e, 0x63);
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_EMERALD);
-    visuals.window_corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0xef, 0xee, 0xea);
+    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0xef, 0xee, 0xea);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_INK);
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0xe3, 0xe2, 0xde);
+    visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(0xe3, 0xe2, 0xde);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_INK);
+    visuals.window_corner_radius = egui::CornerRadius::same(8);
+    for w in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+    ] {
+        w.corner_radius = egui::CornerRadius::same(6);
+    }
+    visuals.window_shadow = egui::Shadow::NONE;
+    visuals.popup_shadow = egui::Shadow::NONE;
     ctx.set_visuals(visuals);
     // Escala propria: o padrao do egui tem texto "small" de 9 px, pequeno demais para ler.
     ctx.style_mut(|style| {
