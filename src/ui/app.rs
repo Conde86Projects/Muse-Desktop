@@ -1634,9 +1634,9 @@ impl MuseCoworkApp {
 
                 ui.add_space(8.0);
                 section_label(ui, "Programa muse");
-                let bin_resp = ui.add(
+                let bin_resp = ui.add_sized(
+                    egui::vec2(ui.available_width(), 36.0),
                     egui::TextEdit::singleline(&mut self.config.muse_binary)
-                        .desired_width(f32::INFINITY)
                         .hint_text("muse ou caminho completo"),
                 );
                 if bin_resp.lost_focus() {
@@ -1665,13 +1665,22 @@ impl MuseCoworkApp {
                 section_label(ui, "Projetos");
                 let mut remove: Option<String> = None;
                 for proj in self.config.projects.clone() {
+                    // Linha do projeto: so o nome da pasta a esquerda, com o
+                    // caminho completo no hover, e o Remover a direita. Antes o
+                    // caminho inteiro ia por baixo do botao e quebrava a linha.
+                    let row_w = ui.available_width();
                     ui.horizontal(|ui| {
-                        ui.label(&proj);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(secondary_button("Remover")).clicked() {
-                                remove = Some(proj.clone());
-                            }
-                        });
+                        ui.allocate_ui_with_layout(
+                            egui::vec2((row_w - 104.0).max(80.0), 36.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(egui::RichText::new(project_name(&proj)))
+                                    .on_hover_text(&proj);
+                            },
+                        );
+                        if ui.add(secondary_button("Remover")).clicked() {
+                            remove = Some(proj.clone());
+                        }
                     });
                 }
                 if let Some(p) = remove {
@@ -1682,9 +1691,9 @@ impl MuseCoworkApp {
                     self.persist_config();
                 }
                 ui.horizontal(|ui| {
-                    ui.add(
+                    ui.add_sized(
+                        egui::vec2(280.0, 36.0),
                         egui::TextEdit::singleline(&mut self.new_project_input)
-                            .desired_width(280.0)
                             .hint_text("Caminho da pasta..."),
                     );
                     if ui.add(secondary_button("Adicionar")).clicked() {
@@ -1846,12 +1855,13 @@ impl MuseCoworkApp {
             );
         });
         ui.add_space(4.0);
-        // Busca: filtra a lista pelo titulo.
-        ui.add(
+        // Busca: filtra a lista pelo titulo. Campo de busca com a mesma
+        // altura dos botoes (36), para nao ficar miudo no meio da lateral.
+        ui.add_sized(
+            egui::vec2(ui.available_width(), 36.0),
             egui::TextEdit::singleline(&mut self.session_filter)
                 .hint_text("Buscar nas sessões")
-                .font(egui::TextStyle::Small)
-                .desired_width(f32::INFINITY),
+                .font(egui::TextStyle::Body),
         );
         ui.add_space(4.0);
 
