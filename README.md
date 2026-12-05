@@ -7,7 +7,7 @@ Cliente desktop nativo em Rust (`eframe`/`egui` + `tokio`) para orquestrar o CLI
 ### Windows
 Requisitos:
 - Rust (toolchain MSVC estavel)
-- `git` no `PATH` (para isolamento opcional em `git worktree`)
+- `git` no `PATH` (para isolamento opcional em `git worktree`; o botao "Remover worktree da sessao" apaga a pasta e o branch, e o git recusa se houver alteracoes nao salvas)
 - `muse.exe` no `PATH` ou caminho informado diretamente na barra lateral da UI
 
 ```powershell
@@ -68,11 +68,11 @@ Em sessoes Wayland puras:
 - Sessoes: `session/start` (com fallback automatico sem `approvalMode` em `approval_mode_ceiling` e registro de `config.mcpServers`), `session/list`, `session/read`, `session/resume`, `session/setApprovalMode`
 - Turnos: `turn/start` (com `workspaceRoots` quando isolado em worktree), `turn/interrupt` (`retract: false`, estado "Parando..." ate notificacao terminal)
 - Aprovacoes: `approval/decide` (anti-replay por `(sessionId, approvalId) -> requirementId`, `requirementId` pinado no card, retry unico em `[retryable=true]`, tratamento de `-32051` como terminal, cards compostos ate `terminal=true`), recibo imediato `{}` para requests do servidor `approval/request` e `userInput/request`
-- Entrada do usuario e saidas: `userInput/answer`, `item/readOutput` (blocos limitados a 64 KiB, offset <= 64 MiB, `outputRef` <= 2048 chars), `session/userShell`
+- Entrada do usuario e saidas: `userInput/answer`, `item/readOutput` (blocos limitados a 64 KiB, offset <= 64 MiB, `outputRef` <= 2048 chars)
 - Notificacoes tratadas no pump + `EventBuffer` (capacidade 2000) + `SerializedPoller`: `turn/started`, `turn/completed`, `turn/stopped`, `turn/retracted`, `turn/retryScheduled`, `turn/unqueued`, `item/started`, `item/delta`, `item/updated`, `item/completed`, `approval/requested`, `approval/updated`, `approval/resolved`, `userInput/requested`
 
-### Metodos finos disponiveis no cliente (`MuseHost`) sem tela dedicada na UI
-- `session/fork`, `session/setModel`, `session/setReasoningEffort`, `session/rename`, `session/compact`, `model/list`, `skill/list`, `approval/listPending`, `view/page`
+### Sem camada propria (use `MuseHost::request` quando precisar)
+- `session/fork`, `session/setModel`, `session/setReasoningEffort`, `session/rename`, `session/compact`, `session/userShell`, `model/list`, `skill/list`, `approval/listPending`, `view/page`. Eram wrappers sem uso e foram removidos; recoloque cada um quando uma tela precisar dele.
 
 ### Apenas declarados / tolerados sem erro
 - Notificacoes informativas toleradas sem erro: `session/approvalModeChanged`, `session/branchChanged`, `session/contextUsage`, `session/tokenUsage`, `session/todoListChanged`, `session/goalChanged`, `skill/changed`, `muse/refused`

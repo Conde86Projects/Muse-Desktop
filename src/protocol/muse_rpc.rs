@@ -2,7 +2,7 @@
 //! para orquestrar o processo filho `muse serve`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -406,9 +406,6 @@ impl MuseClient {
         }
     }
 
-    pub fn closed_receiver(&self) -> watch::Receiver<bool> {
-        self.closed.subscribe()
-    }
 
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow()
@@ -1221,124 +1218,16 @@ impl MuseHost {
         self.client.request("item/readOutput", params).await
     }
 
-    pub async fn user_shell(&self, session_id: &str, command_text: &str) -> Result<Value, String> {
-        let session_id = require_non_empty(session_id, "sessionId")?;
-        let command_text = require_non_empty(command_text, "commandText")?;
-        if command_text.chars().count() > MAX_USER_SHELL_CHARS {
-            return Err(format!(
-                "commandText exceeds {MAX_USER_SHELL_CHARS} characters"
-            ));
-        }
-        self.client
-            .request(
-                "session/userShell",
-                json!({
-                    "commandId": new_command_id(),
-                    "sessionId": session_id,
-                    "commandText": command_text,
-                }),
-            )
-            .await
-    }
 
     // Metodos finos opcionais do protocolo MSP
-    pub async fn fork_session(
-        &self,
-        session_id: &str,
-        last_turn_id: Option<&str>,
-    ) -> Result<Value, String> {
-        let mut params = json!({
-            "commandId": new_command_id(),
-            "sessionId": require_non_empty(session_id, "sessionId")?,
-            "excludeItems": true,
-        });
-        if let Some(tid) = last_turn_id.filter(|t| !t.trim().is_empty()) {
-            params["cutPoint"] = json!({"lastTurnId": tid});
-        }
-        self.client.request("session/fork", params).await
-    }
 
-    pub async fn set_model(&self, session_id: &str, model: &str) -> Result<Value, String> {
-        self.client
-            .request(
-                "session/setModel",
-                json!({
-                    "commandId": new_command_id(),
-                    "sessionId": require_non_empty(session_id, "sessionId")?,
-                    "model": require_non_empty(model, "model")?,
-                }),
-            )
-            .await
-    }
 
-    pub async fn set_reasoning_effort(
-        &self,
-        session_id: &str,
-        effort: &str,
-    ) -> Result<Value, String> {
-        self.client
-            .request(
-                "session/setReasoningEffort",
-                json!({
-                    "commandId": new_command_id(),
-                    "sessionId": require_non_empty(session_id, "sessionId")?,
-                    "reasoningEffort": require_non_empty(effort, "reasoningEffort")?,
-                }),
-            )
-            .await
-    }
 
-    pub async fn rename_session(&self, session_id: &str, title: &str) -> Result<Value, String> {
-        self.client
-            .request(
-                "session/rename",
-                json!({
-                    "commandId": new_command_id(),
-                    "sessionId": require_non_empty(session_id, "sessionId")?,
-                    "title": require_non_empty(title, "title")?,
-                }),
-            )
-            .await
-    }
 
-    pub async fn compact_session(&self, session_id: &str) -> Result<Value, String> {
-        self.client
-            .request(
-                "session/compact",
-                json!({
-                    "commandId": new_command_id(),
-                    "sessionId": require_non_empty(session_id, "sessionId")?,
-                }),
-            )
-            .await
-    }
 
-    pub async fn list_models(&self) -> Result<Value, String> {
-        self.client.request("model/list", Value::Null).await
-    }
 
-    pub async fn list_skills(&self) -> Result<Value, String> {
-        self.client.request("skill/list", Value::Null).await
-    }
 
-    pub async fn list_pending_approvals(&self, session_id: Option<&str>) -> Result<Value, String> {
-        let params = match session_id.filter(|s| !s.trim().is_empty()) {
-            Some(sid) => json!({"sessionId": sid}),
-            None => Value::Null,
-        };
-        self.client.request("approval/listPending", params).await
-    }
 
-    pub async fn view_page(&self, session_id: &str, cursor: Option<&str>) -> Result<Value, String> {
-        let mut params = json!({
-            "sessionId": require_non_empty(session_id, "sessionId")?,
-            "limit": 200,
-        });
-        if let Some(c) = cursor.filter(|c| !c.trim().is_empty()) {
-            params["cursor"] = json!(c);
-        }
-        self.client.request("view/page", params).await
-    }
 
     /// Registra manualmente um approval pendente (util em testes).
     #[cfg(test)]
@@ -1587,6 +1476,10 @@ fn handle_notification(
                 .unwrap_or_else(|| "agentMessage".to_string());
             let output_ref = extract_output_ref(params.get("item").unwrap_or(params));
             if method == "item/completed" {
+                // Item fechado: o kind nao e mais consultado, entao a entrada sai do mapa.
+                if let Ok(mut m) = item_kinds.lock() {
+                    m.remove(&(session.clone(), item_id.clone()));
+                }
                 push_event(
                     events,
                     &session,
@@ -1860,170 +1753,6 @@ fn extract_approval_summary(params: &Value) -> String {
         return sub.to_string();
     }
     String::new()
-}
-
-/// Gerenciamento de isolamento por `git worktree` via CLI `git`.
-pub mod worktree {
-    use super::*;
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct WorktreeInfo {
-        pub path: PathBuf,
-        pub branch: Option<String>,
-        pub head: Option<String>,
-        pub clean: bool,
-    }
-
-    fn git_command(workspace: &Path) -> std::process::Command {
-        let mut cmd = std::process::Command::new("git");
-        cmd.current_dir(workspace)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        cmd
-    }
-
-    pub fn validate_ref_name(value: &str, label: &str) -> Result<(), String> {
-        let v = value.trim();
-        if v.is_empty() {
-            return Err(format!("{label} nao pode ser vazio"));
-        }
-        if v.starts_with('-') {
-            return Err(format!("{label} nao pode comecar com '-'"));
-        }
-        if v.chars().any(char::is_whitespace) || v.contains("..") {
-            return Err(format!("{label} contem caracteres invalidos (espaco ou '..')"));
-        }
-        Ok(())
-    }
-
-    pub fn validate_worktree_path(workspace: &Path, name: &str) -> Result<PathBuf, String> {
-        validate_ref_name(name, "nome do worktree")?;
-        if name.contains('/') || name.contains('\\') {
-            return Err("nome do worktree nao pode conter separadores de pasta".to_string());
-        }
-        let base = workspace.join(".muse").join("worktrees");
-        let target = base.join(name);
-        if !target.starts_with(&base) {
-            return Err("caminho do worktree fora de .muse/worktrees/".to_string());
-        }
-        Ok(target)
-    }
-
-    /// Cria um worktree em `<workspace>/.muse/worktrees/<name>`.
-    pub fn create(
-        workspace: &Path,
-        name: &str,
-        branch: &str,
-        base_ref: &str,
-    ) -> Result<PathBuf, String> {
-        validate_ref_name(branch, "branch")?;
-        validate_ref_name(base_ref, "baseRef")?;
-        let target = validate_worktree_path(workspace, name)?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("falha ao criar diretorio .muse/worktrees: {e}"))?;
-        }
-
-        let target_str = target.to_string_lossy().to_string();
-        let out = git_command(workspace)
-            .args(["worktree", "add", "-b", branch, &target_str, base_ref])
-            .output()
-            .map_err(|e| format!("falha ao executar git worktree add: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("git worktree add falhou: {stderr}"));
-        }
-        Ok(target)
-    }
-
-    /// Remove um worktree sob `<workspace>/.muse/worktrees/` somente se estiver limpo.
-    pub fn remove(workspace: &Path, path: &Path) -> Result<(), String> {
-        let base = workspace.join(".muse").join("worktrees");
-        let canon_base = base.canonicalize().unwrap_or(base);
-        let canon_target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if !canon_target.starts_with(&canon_base) {
-            return Err("recusado remover worktree fora de .muse/worktrees/".to_string());
-        }
-
-        let status = git_command(&canon_target)
-            .args(["status", "--porcelain"])
-            .output()
-            .map_err(|e| format!("falha ao checar git status do worktree: {e}"))?;
-        if !status.status.success() {
-            let stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
-            return Err(format!("git status falhou no worktree: {stderr}"));
-        }
-        if !String::from_utf8_lossy(&status.stdout).trim().is_empty() {
-            return Err("worktree possui alteracoes nao commitadas; remocao recusada".to_string());
-        }
-
-        let path_str = canon_target.to_string_lossy().to_string();
-        let out = git_command(workspace)
-            .args(["worktree", "remove", &path_str])
-            .output()
-            .map_err(|e| format!("falha ao executar git worktree remove: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("git worktree remove falhou: {stderr}"));
-        }
-        Ok(())
-    }
-
-    /// Inspeciona worktrees do repositorio.
-    pub fn inspect(workspace: &Path) -> Result<Vec<WorktreeInfo>, String> {
-        let out = git_command(workspace)
-            .args(["worktree", "list", "--porcelain"])
-            .output()
-            .map_err(|e| format!("falha ao executar git worktree list: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("git worktree list falhou: {stderr}"));
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut results = Vec::new();
-        let mut cur_path: Option<PathBuf> = None;
-        let mut cur_head: Option<String> = None;
-        let mut cur_branch: Option<String> = None;
-
-        let flush = |results: &mut Vec<WorktreeInfo>,
-                     cur_path: &mut Option<PathBuf>,
-                     cur_head: &mut Option<String>,
-                     cur_branch: &mut Option<String>| {
-            if let Some(p) = cur_path.take() {
-                let clean = git_command(&p)
-                    .args(["status", "--porcelain"])
-                    .output()
-                    .ok()
-                    .is_some_and(|o| o.status.success() && o.stdout.is_empty());
-                results.push(WorktreeInfo {
-                    path: p,
-                    branch: cur_branch.take(),
-                    head: cur_head.take(),
-                    clean,
-                });
-            }
-        };
-
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                flush(&mut results, &mut cur_path, &mut cur_head, &mut cur_branch);
-            } else if let Some(rest) = line.strip_prefix("worktree ") {
-                cur_path = Some(PathBuf::from(rest.trim()));
-            } else if let Some(rest) = line.strip_prefix("HEAD ") {
-                cur_head = Some(rest.trim().to_string());
-            } else if let Some(rest) = line.strip_prefix("branch ") {
-                cur_branch = Some(rest.trim().to_string());
-            }
-        }
-        flush(&mut results, &mut cur_path, &mut cur_head, &mut cur_branch);
-        Ok(results)
-    }
 }
 
 #[cfg(test)]
@@ -2481,16 +2210,6 @@ mod tests {
         let trunc = buffer.lock().unwrap().poll_since(Some(6));
         assert!(trunc.truncated);
         assert_eq!(trunc.events.len(), 2000);
-    }
-
-    #[test]
-    fn worktree_validation_blocks_unsafe_names() {
-        let ws = PathBuf::from("/tmp/repo");
-        assert!(worktree::validate_worktree_path(&ws, "feat-1").is_ok());
-        assert!(worktree::validate_worktree_path(&ws, "-bad").is_err());
-        assert!(worktree::validate_worktree_path(&ws, "../escape").is_err());
-        assert!(worktree::validate_worktree_path(&ws, "has space").is_err());
-        assert!(worktree::validate_ref_name("--exec", "branch").is_err());
     }
 
     #[test]

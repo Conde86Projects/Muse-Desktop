@@ -879,6 +879,7 @@ mod tests {
     struct FakeCapture {
         width: u32,
         height: u32,
+        origin: (i32, i32),
     }
 
     impl ScreenCapture for FakeCapture {
@@ -888,6 +889,9 @@ mod tests {
                 self.height,
                 image::Rgba([20, 40, 60, 255]),
             ))
+        }
+        fn origin(&self) -> (i32, i32) {
+            self.origin
         }
     }
 
@@ -927,6 +931,7 @@ mod tests {
             FakeCapture {
                 width: w,
                 height: h,
+                origin: (0, 0),
             },
             FakeInput::default(),
         )
@@ -1141,5 +1146,33 @@ mod tests {
         let c = parse_key_combo("ctrl++").unwrap();
         assert_eq!(c.modifiers, vec![ModifierKey::Ctrl]);
         assert!(parse_key_combo("ctrl+").is_err());
+    }
+
+    fn call(srv: &mut ScreenMcpServer<FakeCapture, FakeInput>, name: &str, args: Value) -> Value {
+        srv.handle_frame(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": args}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn click_adds_window_origin_of_last_screenshot() {
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        srv.capture.origin = (500, 200);
+        call(&mut srv, "take_screenshot", json!({"target": "active_window"}));
+        let r = call(&mut srv, "mouse_click", json!({"x": 50, "y": 50}));
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(srv.input.clicks[0].0, 550);
+        assert_eq!(srv.input.clicks[0].1, 250);
+    }
+
+    #[test]
+    fn click_with_coordinate_beyond_i32_is_rejected_not_wrapped() {
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        // 2^32 + 100 viraria 100 com `as i32` e passaria na validacao.
+        let r = call(&mut srv, "mouse_click", json!({"x": 4294967396_i64, "y": 100}));
+        assert_eq!(r["result"]["isError"], true);
+        assert!(srv.input.clicks.is_empty());
     }
 }

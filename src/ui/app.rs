@@ -12,8 +12,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 use crate::mcp::screen_server::SafetyLevel;
+use crate::protocol::worktree;
 use crate::protocol::muse_rpc::{
-    worktree, ApprovalChoice, MuseHost, PollResult, SandboxMode, SerializedPoller, SessionInfo,
+    ApprovalChoice, MuseHost, PollResult, SandboxMode, SerializedPoller, SessionInfo,
     UiEvent, UserInputQuestion, MAX_OUTPUT_LENGTH_BYTES,
 };
 
@@ -98,6 +99,21 @@ fn write_level_file(path: &Path, level: SafetyLevel) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("criar pasta de estado: {e}"))?;
     }
     std::fs::write(path, level.as_str()).map_err(|e| format!("gravar level-file: {e}"))
+}
+
+/// Branch criado junto com o worktree `name`.
+fn worktree_branch(name: &str) -> String {
+    format!("muse/{name}")
+}
+
+/// Remove o worktree `root` do projeto (e seu branch). O nome da pasta define o branch.
+fn remove_session_worktree(project: &Path, root: &str) -> Result<(), String> {
+    let path = Path::new(root);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "caminho de worktree invalido".to_string())?;
+    worktree::remove(project, path, &worktree_branch(name))
 }
 
 /// Trunca resumo de approval em no maximo `max_chars` caracteres.
@@ -527,6 +543,10 @@ enum AsyncMsg {
     },
     PollCompleted(PollResult),
     SendError(String),
+    WorktreeRemoved {
+        session_id: String,
+        result: Result<(), String>,
+    },
     TurnStartOk {
         session_id: String,
         id: u64,
@@ -713,6 +733,17 @@ impl MuseCoworkApp {
                 AsyncMsg::SendError(e) => {
                     self.banner_error = Some(e);
                 }
+                AsyncMsg::WorktreeRemoved { session_id, result } => match result {
+                    Ok(()) => {
+                        self.session_moved_roots.remove(&session_id);
+                        self.sessions.retain(|s| s.session_id != session_id);
+                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            self.active_session_id = None;
+                        }
+                        self.status_line = "Worktree removido".to_string();
+                    }
+                    Err(e) => self.banner_error = Some(format!("Nao removeu o worktree: {e}")),
+                },
                 AsyncMsg::TurnStartOk { session_id, id } => {
                     self.chat.start_done(&session_id, id);
                     self.kick_poll();
@@ -876,11 +907,12 @@ impl MuseCoworkApp {
         let tx = self.tx.clone();
 
         self.rt.spawn(async move {
+            let project_root = PathBuf::from(&base_workspace);
             let (session_root, moved_root) = if use_worktree {
                 let short_id = &uuid::Uuid::new_v4().to_string()[..8];
                 let wt_name = format!("wt-{short_id}");
-                let branch = format!("muse/{wt_name}");
-                let base_path = PathBuf::from(&base_workspace);
+                let branch = worktree_branch(&wt_name);
+                let base_path = project_root.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     worktree::create(&base_path, &wt_name, &branch, "HEAD")
                 })
@@ -938,9 +970,36 @@ impl MuseCoworkApp {
                     });
                 }
                 Err(e) => {
+                    // A sessao nao nasceu: nao deixa o worktree (e o branch) orfaos.
+                    if let Some(root) = moved_root {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            remove_session_worktree(&project_root, &root)
+                        })
+                        .await;
+                    }
                     let _ = tx.send(AsyncMsg::SendError(format!("session/start falhou: {e}")));
                 }
             }
+        });
+    }
+
+    /// Remove o worktree da sessao ativa (git recusa se houver alteracoes nao salvas).
+    fn remove_active_worktree(&mut self) {
+        let (Some(sid), Some(project)) = (self.active_session_id.clone(), self.host_workspace.clone())
+        else {
+            return;
+        };
+        let Some(root) = self.session_moved_roots.get(&sid).cloned() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                remove_session_worktree(Path::new(&project), &root)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("tarefa de worktree falhou: {e}")));
+            let _ = tx.send(AsyncMsg::WorktreeRemoved { session_id: sid, result });
         });
     }
 
@@ -1284,6 +1343,13 @@ impl MuseCoworkApp {
 
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Sessoes").strong().color(ACCENT_CYAN));
+                let has_worktree = self
+                    .active_session_id
+                    .as_ref()
+                    .is_some_and(|id| self.session_moved_roots.contains_key(id));
+                if has_worktree && ui.button("Remover worktree da sessao").clicked() {
+                    self.remove_active_worktree();
+                }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let sessions = self.sessions.clone();
                     for s in sessions {
