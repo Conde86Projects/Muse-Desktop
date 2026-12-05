@@ -10,7 +10,7 @@ cargo test --test real_host -- --ignored --nocapture
 
 Usa o `muse` do `PATH` (no Windows o app acha `muse.exe`, `muse.cmd` ou `muse.bat`). Para outro programa: `$env:MUSE_BIN = "C:\caminho\muse.cmd"`.
 
-Cobre: handshake (`schema 1`), `session/list`, `session/start`, `model/list`. Nao envia turno.
+Cobre: handshake (`schema 1`), `session/list`, `session/start`, `model/list` e `session/setApprovalMode` (`ask`, `workspace`, `yolo`). Nao envia turno.
 A primeira partida pode levar cerca de 25 s (o launcher e um script PowerShell).
 
 ## 2. Roteiro manual na interface (`cargo run`)
@@ -29,7 +29,7 @@ Marque cada item. Anote o que falhar com a mensagem exibida.
 | 8 | Anexar documento | Caminho vai no texto como `[arquivo anexado: ...]` |
 | 9 | Pedir uma acao que exige aprovacao | Card de aprovacao; Aprovar e Negar funcionam |
 | 10 | Esc durante um turno | "Parando..." e depois turno encerrado |
-| 11 | Configuracoes: modo de aprovacao | Novas sessoes usam o modo escolhido |
+| 11 | Configuracoes: modo de aprovacao | Sessao ativa troca na hora (`session/setApprovalMode`); novas sessoes usam o modo escolhido |
 | 12 | Computer Use em **Observar** | Captura de tela funciona; clique/digitacao recusados |
 | 13 | Computer Use em **Observar e agir** | Modal de confirmacao; depois input funciona |
 | 14 | Tema escuro | Contraste legivel em conversa, modais e Configuracoes |

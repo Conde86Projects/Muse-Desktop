@@ -2149,6 +2149,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_approval_mode_sends_mode_field() {
+        let (host, mut writes, client) = build_connected_test_host().await;
+        let host = Arc::new(host);
+        for (ui, expected) in [
+            ("ask", "promptUnmatched"),
+            ("workspace", "onRequest"),
+            ("yolo", "allowAll"),
+        ] {
+            let h = host.clone();
+            let task = tokio::spawn(async move { h.set_approval_mode("s-1", ui).await });
+            let frame = next_frame(&mut writes).await;
+            assert_eq!(frame["method"], "session/setApprovalMode");
+            assert_eq!(frame["params"]["sessionId"], "s-1");
+            assert_eq!(frame["params"]["mode"], expected);
+            assert!(frame["params"].get("approvalMode").is_none());
+            client
+                .ingest(json!({"jsonrpc": "2.0", "id": frame["id"], "result": {}}))
+                .await;
+            task.await.unwrap().unwrap();
+        }
+
+        assert!(host.set_approval_mode("", "ask").await.is_err());
+        assert!(host.set_approval_mode("s-1", "invalido").await.is_err());
+        assert!(writes.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn start_session_retries_without_approval_mode_on_ceiling() {
         let (host, mut writes, client) = build_connected_test_host().await;
         let start_task = tokio::spawn(async move {

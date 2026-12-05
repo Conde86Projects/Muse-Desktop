@@ -49,7 +49,7 @@ async fn real_host_handshake_models_and_session() {
     println!("model/list: {models}");
     assert!(models.get("models").is_some(), "resposta sem `models`: {models}");
 
-    for mode in ["workspace", "ask"] {
+    for mode in ["ask", "workspace", "yolo"] {
         host.set_approval_mode(&session.session_id, mode)
             .await
             .unwrap_or_else(|e| panic!("session/setApprovalMode {mode}: {e}"));
