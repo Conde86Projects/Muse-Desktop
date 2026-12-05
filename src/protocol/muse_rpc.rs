@@ -36,13 +36,17 @@ pub enum SandboxMode {
 
 impl SandboxMode {
     pub fn serve_args(self) -> Vec<&'static str> {
-        match self {
+        // `--trust-workspace`: sem ele o host retém todos os servidores MCP ("workspace is
+        // untrusted"), inclusive o de Computer Use que o app registra em cada sessao.
+        let mut args = match self {
             SandboxMode::Workspace => vec!["serve", "--sandbox-network", "restricted"],
             SandboxMode::Network => vec!["serve", "--sandbox-network", "enabled"],
             SandboxMode::Elevated => {
                 vec!["serve", "--disable-sandbox", "--sandbox-network", "enabled"]
             }
-        }
+        };
+        args.push("--trust-workspace");
+        args
     }
 }
 
@@ -2391,5 +2395,12 @@ mod tests {
         assert_eq!(host.events.lock().unwrap().active_turn("s1").as_deref(), Some("t1"));
         host.events.lock().unwrap().turn_ended("s1", Some("t1"));
         assert!(host.events.lock().unwrap().active_turn("s1").is_none());
+    }
+
+    #[test]
+    fn every_sandbox_mode_trusts_the_workspace_so_mcp_servers_start() {
+        for mode in [SandboxMode::Workspace, SandboxMode::Network, SandboxMode::Elevated] {
+            assert!(mode.serve_args().contains(&"--trust-workspace"), "{mode:?}");
+        }
     }
 }
