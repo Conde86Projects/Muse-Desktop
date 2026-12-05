@@ -9,7 +9,9 @@
 //! precisar reanexar console manualmente. Por isso o binario e
 //! console-subsystem e, no modo GUI, o Windows abre uma janela preta de
 //! console junto do app. A GUI esconde essa janela na largada (ver
-//! `hide_console_window`); o modo MCP mantem o console e o stdio intactos.
+//! `hide_console_window`). O modo MCP tambem esconde a sua, mas so quando
+//! o stdin vem por pipe (ou seja, quando o host o lancou): rodando a mao
+//! num terminal, o console e do usuario e nao se mexe nele.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -86,6 +88,17 @@ fn hide_console_window() {
 fn main() {
     match parse_args() {
         Ok(CliMode::McpScreen(config)) => {
+            // O host lanca este processo com stdin/stdout por pipe, e o
+            // Windows pode dar a ele uma janela de console propria, que fica
+            // aberta junto do app. Esconde so nesse caso: se o stdin for um
+            // terminal, alguem rodou a mao e o console e dele.
+            #[cfg(windows)]
+            {
+                use std::io::IsTerminal;
+                if !std::io::stdin().is_terminal() {
+                    hide_console_window();
+                }
+            }
             let mut server = ScreenMcpServer::new_system(config);
             if let Err(e) = server.run_stdio() {
                 eprintln!("[muse-cowork-screen] erro fatal no loop stdio: {e}");
