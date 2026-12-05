@@ -47,7 +47,7 @@ fn hover_fill() -> egui::Color32 { pick((0xef, 0xee, 0xea), (0x24, 0x24, 0x27)) 
 fn press_fill() -> egui::Color32 { pick((0xe3, 0xe2, 0xde), (0x2e, 0x2e, 0x32)) }
 
 /// Largura maxima do conteudo central (conversa e campo de mensagem).
-const CONTENT_MAX_W: f32 = 760.0;
+const CONTENT_MAX_W: f32 = 560.0;
 
 const APPROVAL_SUMMARY_MAX_CHARS: usize = 200;
 const TOOL_OUTPUT_PREVIEW_CHARS: usize = 600;
@@ -1902,36 +1902,45 @@ impl MuseCoworkApp {
         if !self.pending_act_dialog {
             return;
         }
-        egui::Window::new("Confirmar modo Observar e Agir")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.label(
-                    "O modo 'Observar e agir' permite que o agente controle mouse e teclado na sua tela via servidor MCP.",
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Confirmar e ativar")
-                                    .color(bg_root())
-                                    .strong(),
-                            )
-                            .fill(warn_amber()),
-                        )
-                        .clicked()
-                    {
-                        self.act_confirmed_this_session = true;
-                        self.pending_act_dialog = false;
-                        self.apply_computer_use_level(SafetyLevel::ObserveAndAct);
-                    }
-                    if ui.button("Cancelar").clicked() {
-                        self.pending_act_dialog = false;
-                    }
-                });
+        // Modal: bloqueia o resto da janela; Esc ou clique fora cancelam.
+        let modal = egui::Modal::new(egui::Id::new("act_confirmation")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Confirmar modo Observar e Agir");
+            ui.add_space(8.0);
+            ui.label(
+                "O modo 'Observar e agir' permite que o agente controle mouse e teclado na sua tela via servidor MCP.",
+            );
+            ui.add_space(12.0);
+            let mut decision: Option<bool> = None;
+            ui.horizontal(|ui| {
+                // O foco inicial fica no botao seguro.
+                let cancel = ui.button("Cancelar");
+                if ui.memory(|m| m.focused().is_none()) {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
+                    decision = Some(false);
+                }
+                let confirm = egui::Button::new(
+                    egui::RichText::new("Confirmar e ativar").color(bg_root()).strong(),
+                )
+                .fill(warn_amber());
+                if ui.add(confirm).clicked() {
+                    decision = Some(true);
+                }
             });
+            decision
+        });
+        match modal.inner {
+            Some(true) => {
+                self.act_confirmed_this_session = true;
+                self.pending_act_dialog = false;
+                self.apply_computer_use_level(SafetyLevel::ObserveAndAct);
+            }
+            Some(false) => self.pending_act_dialog = false,
+            None if modal.should_close() => self.pending_act_dialog = false,
+            None => {}
+        }
     }
 }
 
@@ -1945,8 +1954,13 @@ impl eframe::App for MuseCoworkApp {
         self.drain_async_messages();
 
         // Atalho global Esc -> turn/interrupt
+        // Com Configuracoes aberta, Esc a fecha em vez de interromper o turno.
         if !self.pending_act_dialog && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.trigger_interrupt();
+            if self.settings_open {
+                self.settings_open = false;
+            } else {
+                self.trigger_interrupt();
+            }
         }
 
         // Polling periodico serializado: 150ms rodando, 1000ms ocioso
@@ -1990,7 +2004,7 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     DARK_THEME.store(dark, Ordering::Relaxed);
     let mut visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     visuals.panel_fill = bg_panel();
-    visuals.window_fill = bg_root();
+    visuals.window_fill = bg_elevated();
     visuals.window_stroke = egui::Stroke::new(1.0_f32, border_subtle());
     visuals.extreme_bg_color = bg_root();
     visuals.faint_bg_color = bg_panel();
@@ -2017,8 +2031,16 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     ] {
         w.corner_radius = egui::CornerRadius::same(8);
     }
-    visuals.window_shadow = egui::Shadow::NONE;
-    visuals.popup_shadow = egui::Shadow::NONE;
+    // Janelas e menus flutuam sobre a pagina: sombra suave (mais forte no escuro) separa as camadas.
+    let shadow_alpha = if dark { 110 } else { 22 };
+    let shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(shadow_alpha),
+    };
+    visuals.window_shadow = shadow;
+    visuals.popup_shadow = shadow;
     ctx.set_visuals(visuals);
     // Escala propria: o padrao do egui tem texto "small" de 9 px, pequeno demais para ler.
     ctx.style_mut(|style| {
