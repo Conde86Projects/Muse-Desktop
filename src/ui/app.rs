@@ -55,6 +55,20 @@ const CONTENT_MAX_W: f32 = 560.0;
 const APPROVAL_SUMMARY_MAX_CHARS: usize = 200;
 const TOOL_OUTPUT_PREVIEW_CHARS: usize = 600;
 
+/// Servidor MCP de Computer Use deste app, no formato de `config.mcpServers` do host. Vale na
+/// criacao e na retomada da sessao: o caminho do arquivo de nivel muda a cada janela.
+fn screen_mcp_servers(level_file: &Path) -> Result<Value, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Não foi possível localizar o executável atual para o MCP: {e}"))?;
+    Ok(json!({
+        "muse-cowork-screen": {
+            "transport": "stdio",
+            "command": exe.to_string_lossy().to_string(),
+            "args": ["--mcp-screen", "--level-file", level_file.to_string_lossy().to_string()]
+        }
+    }))
+}
+
 /// Branch criado junto com o worktree `name`.
 fn worktree_branch(name: &str) -> String {
     format!("muse/{name}")
@@ -1216,22 +1230,10 @@ impl MuseCoworkApp {
 
             // Sempre registra: com o nivel `Off` o servidor lista zero ferramentas, e assim
             // trocar o nivel na barra superior vale tambem para sessoes ja abertas.
-            let mcp_servers = match std::env::current_exe() {
-                Ok(exe) => Some(json!({
-                    "muse-cowork-screen": {
-                        "transport": "stdio",
-                        "command": exe.to_string_lossy().to_string(),
-                        "args": [
-                            "--mcp-screen",
-                            "--level-file",
-                            level_file.to_string_lossy().to_string()
-                        ]
-                    }
-                })),
+            let mcp_servers = match screen_mcp_servers(&level_file) {
+                Ok(v) => Some(v),
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::SendError(format!(
-                        "Não foi possível localizar o executável atual para o MCP: {e}"
-                    )));
+                    let _ = tx.send(AsyncMsg::SendError(e));
                     None
                 }
             };
@@ -1351,10 +1353,11 @@ impl MuseCoworkApp {
         self.models_for = Some(sid.clone());
         self.models.clear();
         let tx = self.tx.clone();
+        let mcp = screen_mcp_servers(&self.level_file).ok();
         self.rt.spawn(async move {
             // O host so responde `model/list` de sessao carregada; retomar antes evita o erro
             // `sessionNotLoaded` ao abrir uma sessao antiga logo apos conectar.
-            let _ = host.resume_session(&sid).await;
+            let _ = host.resume_session(&sid, mcp).await;
             let result = host
                 .request("model/list", json!({ "sessionId": sid }))
                 .await
@@ -1423,8 +1426,9 @@ impl MuseCoworkApp {
             .get(&session_id)
             .is_some_and(|e| !e.is_empty());
         let tx = self.tx.clone();
+        let mcp = screen_mcp_servers(&self.level_file).ok();
         self.rt.spawn(async move {
-            if let Err(e) = host.resume_session(&session_id).await {
+            if let Err(e) = host.resume_session(&session_id, mcp).await {
                 let _ = tx.send(AsyncMsg::SendError(friendly_error("retomar a sessão", &e)));
                 return;
             }
@@ -3029,6 +3033,16 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
 #[cfg(test)]
 mod tests {
     use crate::ui::config::safe_start_level;
+
+    #[test]
+    fn screen_mcp_servers_points_at_this_windows_level_file() {
+        let v = super::screen_mcp_servers(std::path::Path::new("C:/x/level_7.txt")).unwrap();
+        let args = v["muse-cowork-screen"]["args"].as_array().unwrap();
+        assert_eq!(args[0], "--mcp-screen");
+        assert_eq!(args[1], "--level-file");
+        assert_eq!(args[2], "C:/x/level_7.txt");
+        assert_eq!(v["muse-cowork-screen"]["transport"], "stdio");
+    }
 
 
     #[test]

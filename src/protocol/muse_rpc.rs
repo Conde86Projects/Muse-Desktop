@@ -1132,18 +1132,23 @@ impl MuseHost {
             .await
     }
 
-    pub async fn resume_session(&self, session_id: &str) -> Result<SessionInfo, String> {
+    /// Retoma uma sessao. Com `mcp_servers`, o host registra esses servidores nela: sem isso uma
+    /// sessao criada antes (ou noutro host) volta sem as ferramentas de Computer Use. Retomar de
+    /// novo na mesma execucao nao sobe o servidor outra vez (conferido contra o muse real).
+    pub async fn resume_session(
+        &self,
+        session_id: &str,
+        mcp_servers: Option<Value>,
+    ) -> Result<SessionInfo, String> {
         let session_id = require_non_empty(session_id, "sessionId")?;
-        let res = self
-            .client
-            .request(
-                "session/resume",
-                json!({
-                    "commandId": new_command_id(),
-                    "sessionId": session_id,
-                }),
-            )
-            .await?;
+        let mut params = json!({
+            "commandId": new_command_id(),
+            "sessionId": session_id,
+        });
+        if let Some(servers) = mcp_servers {
+            params["config"] = json!({ "mcpServers": servers });
+        }
+        let res = self.client.request("session/resume", params).await?;
         let session = parse_session_info(res.get("session").unwrap_or(&res));
         if let Ok(mut set) = self.known_sessions.lock() {
             set.insert(session.session_id.clone());
