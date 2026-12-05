@@ -22,9 +22,10 @@ use crate::protocol::muse_rpc::{
     UiEvent, UserInputQuestion, MAX_OUTPUT_LENGTH_BYTES,
 };
 
-// Monocromatico, claro ou escuro. Cor so para significado (estado, erro, aviso), em tons que
-// passam 4.5:1 sobre o fundo do tema. O tema vive num atomico para as funcoes de cor
-// nao precisarem de contexto.
+// Fundos monocromaticos, claro ou escuro. A unica cor de destaque para acoes e o azul
+// do Muse (#3B82F6, branco por cima no claro). Cor so para significado (estado, erro,
+// aviso), em tons que passam 4.5:1 sobre o fundo do tema. O tema vive num atomico
+// para as funcoes de cor nao precisarem de contexto.
 static DARK_THEME: AtomicBool = AtomicBool::new(false);
 
 fn pick(light: (u8, u8, u8), dark: (u8, u8, u8)) -> egui::Color32 {
@@ -42,6 +43,30 @@ fn text_primary() -> egui::Color32 { pick((0x11, 0x11, 0x11), (0xee, 0xee, 0xef)
 fn text_muted() -> egui::Color32 { pick((0x6b, 0x6b, 0x67), (0xa1, 0xa1, 0xa6)) }
 /// Tinta principal: botoes primarios (texto na cor do fundo) e titulos.
 fn accent_ink() -> egui::Color32 { pick((0x11, 0x11, 0x11), (0xee, 0xee, 0xef)) }
+/// Azul do Muse, a unica cor de destaque para acoes. E o mesmo azul da seta do
+/// overlay do agente (59, 130, 246). No escuro, um azul mais claro para manter
+/// o contraste sobre o fundo escuro.
+fn accent_blue() -> egui::Color32 { pick((0x3b, 0x82, 0xf6), (0x60, 0xa5, 0xfa)) }
+/// Texto sobre o azul do Muse: branco no claro, tinta escura no escuro.
+fn on_accent() -> egui::Color32 { pick((0xff, 0xff, 0xff), (0x0b, 0x12, 0x20)) }
+
+/// Variantes de botao do sistema de design (skill ui_design_system). Toda tela
+/// usa uma destas tres funcoes em vez de montar o botao na mao, para que todos
+/// os botoes tenham a mesma altura, o mesmo raio e o mesmo respiro.
+fn primary_button(label: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(label).color(on_accent()).strong())
+        .fill(accent_blue())
+        .corner_radius(egui::CornerRadius::same(8))
+}
+fn secondary_button(label: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(label).color(text_primary()))
+        .corner_radius(egui::CornerRadius::same(8))
+}
+fn ghost_button(label: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(label).color(accent_blue()))
+        .frame(false)
+        .corner_radius(egui::CornerRadius::same(8))
+}
 fn accent_emerald() -> egui::Color32 { pick((0x34, 0x65, 0x38), (0x6f, 0xcf, 0x8a)) }
 fn danger_red() -> egui::Color32 { pick((0x9f, 0x2f, 0x2d), (0xf2, 0x8b, 0x82)) }
 fn warn_amber() -> egui::Color32 { pick((0x95, 0x64, 0x00), (0xe3, 0xb3, 0x41)) }
@@ -1618,7 +1643,7 @@ impl MuseCoworkApp {
                 }
                 ui.horizontal(|ui| {
                     let can_test = self.selected_project.is_some() && !self.connecting;
-                    if ui.add_enabled(can_test, egui::Button::new("Testar e conectar")).clicked() {
+                    if ui.add_enabled(can_test, primary_button("Testar e conectar")).clicked() {
                         self.persist_config();
                         if let Some(proj) = self.selected_project.clone() {
                             self.connect_host(proj);
@@ -1642,7 +1667,7 @@ impl MuseCoworkApp {
                     ui.horizontal(|ui| {
                         ui.label(&proj);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new("Remover").min_size(egui::vec2(72.0, 28.0))).clicked() {
+                            if ui.add(secondary_button("Remover")).clicked() {
                                 remove = Some(proj.clone());
                             }
                         });
@@ -1661,7 +1686,7 @@ impl MuseCoworkApp {
                             .desired_width(280.0)
                             .hint_text("Caminho da pasta..."),
                     );
-                    if ui.button("Adicionar").clicked() {
+                    if ui.add(secondary_button("Adicionar")).clicked() {
                         let p = self.new_project_input.trim().to_string();
                         if !p.is_empty() && !self.config.projects.contains(&p) {
                             self.config.projects.push(p.clone());
@@ -1680,7 +1705,7 @@ impl MuseCoworkApp {
                     status_dot(ui, connected);
                     ui.label(if connected { "Conectado" } else { "Desconectado" });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let kill_btn = egui::Button::new("Encerrar host");
+                        let kill_btn = secondary_button("Encerrar host");
                         if ui.add_enabled(self.host.is_some(), kill_btn).clicked() {
                             if self.chat.any_running() {
                                 self.pending_kill_dialog = true;
@@ -1725,9 +1750,8 @@ impl MuseCoworkApp {
                     });
                     if ui
                         .add(
-                            egui::Button::new("Configurações")
-                                .frame(false)
-                                .min_size(egui::vec2(ui.available_width(), 30.0)),
+                            ghost_button("Configurações")
+                                .min_size(egui::vec2(ui.available_width(), 36.0)),
                         )
                         .clicked()
                     {
@@ -1764,7 +1788,7 @@ impl MuseCoworkApp {
         if self.config.projects.is_empty() {
             ui.label(egui::RichText::new("Nenhum projeto ainda.").color(text_muted()));
             if ui
-                .add(egui::Button::new("Adicionar projeto").min_size(egui::vec2(width, 32.0)))
+                .add(secondary_button("Adicionar projeto").min_size(egui::vec2(width, 36.0)))
                 .clicked()
             {
                 self.settings_open = true;
@@ -1795,11 +1819,8 @@ impl MuseCoworkApp {
             // Sem botao de conectar: o app conecta sozinho; falhas se resolvem em Configuracoes.
             if same_workspace {
                 // Botao principal sempre cheio, como no app de referencia.
-                let btn =
-                    egui::Button::new(egui::RichText::new("+ Nova sessão").color(bg_root()).strong())
-                        .fill(accent_ink())
-                        .min_size(egui::vec2(width, 38.0))
-                        .corner_radius(10.0);
+                let btn = primary_button("+ Nova sessão")
+                    .min_size(egui::vec2(width, 36.0));
                 if ui.add(btn).clicked() {
                     self.start_new_session();
                 }
@@ -1836,7 +1857,7 @@ impl MuseCoworkApp {
         let has_worktree = self.active_session_id.as_ref().is_some_and(|id| {
             self.session_moved_roots.contains_key(id) && !self.chat.is_running(id)
         });
-        if has_worktree && ui.button("Remover worktree da sessão").clicked() {
+        if has_worktree && ui.add(secondary_button("Remover worktree da sessão")).clicked() {
             self.remove_active_worktree();
         }
         let sessions = &self.sessions;
@@ -1932,7 +1953,7 @@ impl MuseCoworkApp {
                                         ui.label(egui::RichText::new(d).small().color(text_muted()));
                                     }
                                 });
-                                if ui.add(egui::Button::new("Fechar").min_size(egui::vec2(64.0, 28.0))).clicked() {
+                                if ui.add(secondary_button("Fechar")).clicked() {
                                     self.banner_error = None;
                                 }
                             });
@@ -2041,7 +2062,7 @@ impl MuseCoworkApp {
                                                 };
                                                 ui.label(egui::RichText::new(preview).monospace());
                                                 if let Some(oref) = output_ref {
-                                                    if *has_more && ui.button("Carregar mais").clicked() {
+                                                    if *has_more && ui.add(ghost_button("Carregar mais")).clicked() {
                                                         if let Some(host) = self.host.clone() {
                                                             let sid_owned = sid.to_string();
                                                             let iid = item_id.clone();
@@ -2162,10 +2183,7 @@ impl MuseCoworkApp {
                                         }
                                     };
                                     if ui
-                                        .add(
-                                            egui::Button::new(egui::RichText::new(label).small())
-                                                .min_size(egui::vec2(0.0, 28.0)),
-                                        )
+                                        .add(secondary_button(&label))
                                         .on_hover_text(format!("{kind}\nClique para remover."))
                                         .clicked()
                                     {
@@ -2212,10 +2230,8 @@ impl MuseCoworkApp {
                             let attach = ui
                                 .add_enabled(
                                     attach_enabled,
-                                    egui::Button::new("")
-                                        .frame(false)
-                                        .min_size(egui::vec2(38.0, 38.0))
-                                        .corner_radius(12.0),
+                                    ghost_button("")
+                                        .min_size(egui::vec2(38.0, 38.0)),
                                 )
                                 .on_hover_text("Anexar imagem ou documento");
                             paint_paperclip(
@@ -2248,7 +2264,7 @@ impl MuseCoworkApp {
                                     let can_send = has_session
                                         && !self.composer_text.trim().is_empty();
                                     let send =
-                                        round_action_button(ui, can_send, false, accent_ink())
+                                        round_action_button(ui, can_send, false, accent_blue())
                                             .on_hover_text("Enviar");
                                     if can_send && send.clicked() {
                                         self.send_composer();
@@ -2382,7 +2398,7 @@ impl MuseCoworkApp {
                         for choice in &card.choices {
                             let label = format_approval_choice_label(choice);
                             if ui
-                                .add_enabled(!card.busy, egui::Button::new(label))
+                                .add_enabled(!card.busy, secondary_button(&label))
                                 .clicked()
                             {
                                 card.busy = true;
@@ -2467,7 +2483,7 @@ impl MuseCoworkApp {
                         ui.colored_label(danger_red(), err);
                     }
                     if ui
-                        .add_enabled(!card.busy, egui::Button::new("Enviar resposta"))
+                        .add_enabled(!card.busy, primary_button("Enviar resposta"))
                         .clicked()
                     {
                         card.busy = true;
@@ -2580,7 +2596,7 @@ fn confirm_modal(
         ui.add_space(12.0);
         let mut decision: Option<bool> = None;
         ui.horizontal(|ui| {
-            let cancel = ui.button("Cancelar");
+            let cancel = ui.add(secondary_button("Cancelar"));
             if ui.memory(|m| m.focused().is_none()) {
                 cancel.request_focus();
             }
@@ -2927,9 +2943,9 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     visuals.extreme_bg_color = bg_root();
     visuals.faint_bg_color = bg_panel();
     visuals.override_text_color = Some(text_primary());
-    visuals.hyperlink_color = accent_ink();
+    visuals.hyperlink_color = accent_blue();
     visuals.selection.bg_fill = press_fill();
-    visuals.selection.stroke = egui::Stroke::new(2.0_f32, accent_ink());
+    visuals.selection.stroke = egui::Stroke::new(2.0_f32, accent_blue());
     visuals.widgets.noninteractive.bg_fill = bg_panel();
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border_subtle());
     visuals.widgets.inactive.bg_fill = bg_elevated();
@@ -2937,11 +2953,11 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border_control());
     visuals.widgets.hovered.bg_fill = hover_fill();
     visuals.widgets.hovered.weak_bg_fill = hover_fill();
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent_ink());
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent_blue());
     visuals.widgets.active.bg_fill = press_fill();
     visuals.widgets.active.weak_bg_fill = press_fill();
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent_ink());
-    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent_blue());
+    visuals.window_corner_radius = egui::CornerRadius::same(8);
     for w in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,
@@ -2959,26 +2975,28 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     };
     visuals.window_shadow = shadow;
     visuals.popup_shadow = shadow;
-    visuals.menu_corner_radius = egui::CornerRadius::same(10);
+    visuals.menu_corner_radius = egui::CornerRadius::same(8);
     ctx.set_visuals(visuals);
     // Escala propria: o padrao do egui tem texto "small" de 9 px, pequeno demais para ler.
     ctx.style_mut(|style| {
         use egui::{FontFamily::{Monospace, Proportional}, FontId, TextStyle};
         style.text_styles = [
-            (TextStyle::Heading, FontId::new(18.0, Proportional)),
-            (TextStyle::Body, FontId::new(14.0, Proportional)),
-            (TextStyle::Button, FontId::new(14.0, Proportional)),
-            (TextStyle::Small, FontId::new(12.0, Proportional)),
+            (TextStyle::Heading, FontId::new(20.0, Proportional)),
+            (TextStyle::Body, FontId::new(13.0, Proportional)),
+            (TextStyle::Button, FontId::new(13.0, Proportional)),
+            (TextStyle::Small, FontId::new(11.0, Proportional)),
             (TextStyle::Monospace, FontId::new(13.0, Monospace)),
         ]
         .into();
         // Respiro proprio: o padrao do egui deixa botoes apertados e janelas/menus
-        // colados nas bordas.
-        style.spacing.button_padding = egui::vec2(12.0, 8.0);
+        // colados nas bordas. Escala do sistema de design: altura de botao 36,
+        // com respiro lateral 16 e vertical 11.
+        style.spacing.button_padding = egui::vec2(16.0, 11.0);
+        style.spacing.interact_size.y = 36.0;
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.window_margin = egui::Margin::same(16);
         style.spacing.menu_margin = egui::Margin::same(8);
-        style.spacing.indent = 20.0;
+        style.spacing.indent = 16.0;
     });
 }
 #[cfg(test)]
