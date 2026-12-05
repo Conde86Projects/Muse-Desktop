@@ -611,6 +611,32 @@ enum AttachKind {
     Path(String),
 }
 
+/// O que o usuario enviou, guardado ate o host confirmar o turno: se o envio falhar,
+/// volta para o campo de mensagem em vez de se perder.
+struct SentDraft {
+    text: String,
+    attachments: Vec<Attachment>,
+}
+
+/// Devolve o rascunho ao campo so se o usuario ainda nao escreveu outra coisa.
+fn restore_draft(composer: &mut String, attachments: &mut Vec<Attachment>, draft: SentDraft) -> bool {
+    if !composer.trim().is_empty() || !attachments.is_empty() {
+        return false;
+    }
+    *composer = draft.text;
+    *attachments = draft.attachments;
+    true
+}
+
+/// Texto que aparece no chat: a mensagem inteira mais a lista de anexos.
+fn user_bubble_text(original: &str, attachment_names: &[&str]) -> String {
+    if attachment_names.is_empty() {
+        original.to_string()
+    } else {
+        format!("{original}\n[anexos: {}]", attachment_names.join(", "))
+    }
+}
+
 fn load_attachment(path: &Path) -> Result<Attachment, String> {
     use base64::Engine;
     let name = path
@@ -633,10 +659,12 @@ fn load_attachment(path: &Path) -> Result<Attachment, String> {
     let Some(media_type) = media_type else {
         return Ok(Attachment { name, kind: AttachKind::Path(path.display().to_string()) });
     };
-    let bytes = std::fs::read(path).map_err(|e| format!("Não li {name}: {e}"))?;
-    if bytes.is_empty() || bytes.len() > crate::protocol::muse_rpc::MAX_TURN_IMAGE_BYTES {
+    // O tamanho vem dos metadados: ler primeiro um arquivo enorme travaria a janela.
+    let size = std::fs::metadata(path).map_err(|e| format!("Não li {name}: {e}"))?.len();
+    if size == 0 || size > crate::protocol::muse_rpc::MAX_TURN_IMAGE_BYTES as u64 {
         return Err(format!("{name}: a imagem precisa ter até 5 MB."));
     }
+    let bytes = std::fs::read(path).map_err(|e| format!("Não li {name}: {e}"))?;
     Ok(Attachment {
         name,
         kind: AttachKind::Image {
@@ -722,6 +750,7 @@ pub struct MuseCoworkApp {
     models: Vec<ModelChoice>,
     models_for: Option<String>,
     attachments: Vec<Attachment>,
+    sent_drafts: HashMap<u64, SentDraft>,
 
     selected_project: Option<String>,
     new_project_input: String,
@@ -766,6 +795,7 @@ impl MuseCoworkApp {
             models: Vec::new(),
             models_for: None,
             attachments: Vec::new(),
+            sent_drafts: HashMap::new(),
             selected_project,
             new_project_input: String::new(),
             isolate_worktree: false,
@@ -840,6 +870,7 @@ impl MuseCoworkApp {
                             self.sessions.first().map(|s| s.session_id.clone());
                     }
                     self.chat.pending_starts.clear();
+                    self.sent_drafts.clear();
                     self.chat.running_sessions = self
                         .sessions
                         .iter()
@@ -863,6 +894,7 @@ impl MuseCoworkApp {
                     self.models_for = None;
                     self.chat.running_sessions.clear();
                     self.chat.pending_starts.clear();
+                    self.sent_drafts.clear();
                     self.chat.stopping_sessions.clear();
                     self.status_line = "Host encerrado".to_string();
                 }
@@ -910,6 +942,7 @@ impl MuseCoworkApp {
                     Err(e) => self.banner_error = Some(format!("Não removeu o worktree: {e}")),
                 },
                 AsyncMsg::TurnStartOk { session_id, id } => {
+                    self.sent_drafts.remove(&id);
                     self.chat.start_done(&session_id, id);
                     self.kick_poll();
                 }
@@ -919,7 +952,16 @@ impl MuseCoworkApp {
                     error,
                 } => {
                     self.chat.start_failed(&session_id, id);
-                    self.banner_error = Some(error);
+                    let back = self.active_session_id.as_deref() == Some(session_id.as_str())
+                        && self.sent_drafts.remove(&id).is_some_and(|d| {
+                            restore_draft(&mut self.composer_text, &mut self.attachments, d)
+                        });
+                    self.sent_drafts.remove(&id);
+                    self.banner_error = Some(if back {
+                        format!("{error}. Sua mensagem voltou para o campo.")
+                    } else {
+                        error
+                    });
                 }
                 AsyncMsg::InterruptFailed { session_id, error } => {
                     self.chat.stopping_sessions.remove(&session_id);
@@ -1181,6 +1223,7 @@ impl MuseCoworkApp {
         self.composer_text.clear();
         // Imagens viram partes do turno; outros arquivos entram como linhas de caminho no texto.
         let attachments = std::mem::take(&mut self.attachments);
+        let original = text.clone();
         let mut text = text;
         let mut images: Vec<(String, String)> = Vec::new();
         for a in &attachments {
@@ -1191,15 +1234,11 @@ impl MuseCoworkApp {
                 AttachKind::Path(p) => text.push_str(&format!("\n[arquivo anexado: {p}]")),
             }
         }
-        let shown = if attachments.is_empty() {
-            text.clone()
-        } else {
-            let names: Vec<&str> = attachments.iter().map(|a| a.name.as_str()).collect();
-            format!("{}\n[anexos: {}]", text.lines().next().unwrap_or(""), names.join(", "))
-        };
-        self.chat.push_user_message(&session_id, shown);
+        let names: Vec<&str> = attachments.iter().map(|a| a.name.as_str()).collect();
+        self.chat.push_user_message(&session_id, user_bubble_text(&original, &names));
         // Marca como rodando ja: o Parar funciona antes do primeiro poll drenar turn/started.
         let send_id = self.chat.start_begin(&session_id);
+        self.sent_drafts.insert(send_id, SentDraft { text: original, attachments });
 
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -2466,6 +2505,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn user_bubble_keeps_every_line_and_lists_attachments() {
+        assert_eq!(user_bubble_text("a\nb", &[]), "a\nb");
+        assert_eq!(user_bubble_text("a\nb", &["x.png", "n.pdf"]), "a\nb\n[anexos: x.png, n.pdf]");
+    }
+
+    #[test]
+    fn failed_send_restores_draft_only_into_an_empty_composer() {
+        let draft = || SentDraft {
+            text: "oi".into(),
+            attachments: vec![Attachment { name: "a.png".into(), kind: AttachKind::Path("a.png".into()) }],
+        };
+        let (mut text, mut atts) = (String::new(), Vec::new());
+        assert!(restore_draft(&mut text, &mut atts, draft()));
+        assert_eq!((text.as_str(), atts.len()), ("oi", 1));
+        // O usuario ja escreveu outra coisa: nao sobrescreve.
+        let (mut text, mut atts) = ("novo".to_string(), Vec::new());
+        assert!(!restore_draft(&mut text, &mut atts, draft()));
+        assert_eq!(text, "novo");
+    }
+
+    #[test]
+    fn oversized_image_is_rejected_from_metadata() {
+        let dir = std::env::temp_dir().join(format!("muse-big-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("grande.png");
+        std::fs::write(&big, vec![0u8; crate::protocol::muse_rpc::MAX_TURN_IMAGE_BYTES + 1]).unwrap();
+        assert!(load_attachment(&big).unwrap_err().contains("5 MB"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn content_column_is_centered_and_capped() {
         // 1020 px de painel: a coluna fica em CONTENT_MAX_W (a margem i8 antiga dava ~770).
