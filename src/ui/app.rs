@@ -23,7 +23,7 @@ use crate::protocol::muse_rpc::{
 };
 
 // Fundos monocromaticos, claro ou escuro. A unica cor de destaque para acoes e o azul
-// do Muse (#3B82F6, branco por cima no claro). Cor so para significado (estado, erro,
+// do Muse (#3B82F6, sempre com letra branca por cima). Cor so para significado (estado, erro,
 // aviso), em tons que passam 4.5:1 sobre o fundo do tema. O tema vive num atomico
 // para as funcoes de cor nao precisarem de contexto.
 static DARK_THEME: AtomicBool = AtomicBool::new(false);
@@ -36,19 +36,20 @@ fn pick(light: (u8, u8, u8), dark: (u8, u8, u8)) -> egui::Color32 {
 fn bg_root() -> egui::Color32 { pick((0xff, 0xff, 0xff), (0x0b, 0x0b, 0x0c)) }
 fn bg_panel() -> egui::Color32 { pick((0xf7, 0xf6, 0xf3), (0x13, 0x13, 0x14)) }
 fn bg_elevated() -> egui::Color32 { pick((0xff, 0xff, 0xff), (0x1a, 0x1a, 0x1c)) }
-/// Borda de campos e botoes: 3:1 ou mais contra os paineis (a subtle e so decorativa).
-fn border_control() -> egui::Color32 { pick((0x8c, 0x8c, 0x88), (0x80, 0x80, 0x84)) }
+/// Borda de campos e botoes: suave, para o campo nao gritar contra o fundo.
+/// A borda forte deixava os inputs com cara de moldura cinza no tema escuro.
+fn border_control() -> egui::Color32 { pick((0xc8, 0xc8, 0xc2), (0x3f, 0x3f, 0x43)) }
 fn border_subtle() -> egui::Color32 { pick((0xe5, 0xe4, 0xe0), (0x2a, 0x2a, 0x2d)) }
 fn text_primary() -> egui::Color32 { pick((0x11, 0x11, 0x11), (0xee, 0xee, 0xef)) }
 fn text_muted() -> egui::Color32 { pick((0x6b, 0x6b, 0x67), (0xa1, 0xa1, 0xa6)) }
 /// Tinta principal: botoes primarios (texto na cor do fundo) e titulos.
 fn accent_ink() -> egui::Color32 { pick((0x11, 0x11, 0x11), (0xee, 0xee, 0xef)) }
 /// Azul do Muse, a unica cor de destaque para acoes. E o mesmo azul da seta do
-/// overlay do agente (59, 130, 246). No escuro, um azul mais claro para manter
-/// o contraste sobre o fundo escuro.
-fn accent_blue() -> egui::Color32 { pick((0x3b, 0x82, 0xf6), (0x60, 0xa5, 0xfa)) }
-/// Texto sobre o azul do Muse: branco no claro, tinta escura no escuro.
-fn on_accent() -> egui::Color32 { pick((0xff, 0xff, 0xff), (0x0b, 0x12, 0x20)) }
+/// overlay do agente (59, 130, 246). O mesmo azul nos dois temas, sempre com
+/// letra branca por cima, como o Adrian pediu.
+fn accent_blue() -> egui::Color32 { pick((0x3b, 0x82, 0xf6), (0x3b, 0x82, 0xf6)) }
+/// Texto sobre o azul do Muse: sempre branco.
+fn on_accent() -> egui::Color32 { egui::Color32::WHITE }
 
 /// Variantes de botao do sistema de design (skill ui_design_system). Toda tela
 /// usa uma destas tres funcoes em vez de montar o botao na mao, para que todos
@@ -2982,9 +2983,9 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
         use egui::{FontFamily::{Monospace, Proportional}, FontId, TextStyle};
         style.text_styles = [
             (TextStyle::Heading, FontId::new(20.0, Proportional)),
-            (TextStyle::Body, FontId::new(13.0, Proportional)),
-            (TextStyle::Button, FontId::new(13.0, Proportional)),
-            (TextStyle::Small, FontId::new(11.0, Proportional)),
+            (TextStyle::Body, FontId::new(14.0, Proportional)),
+            (TextStyle::Button, FontId::new(14.0, Proportional)),
+            (TextStyle::Small, FontId::new(12.0, Proportional)),
             (TextStyle::Monospace, FontId::new(13.0, Monospace)),
         ]
         .into();
