@@ -7,12 +7,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-use crate::mcp::screen_server::{activity_file_path, activity_is_recent, now_unix_ms, SafetyLevel};
+use crate::mcp::screen_server::{activity_file_path, SafetyLevel};
+pub use super::config::{acquire_instance_lock, level_state_file_path, AppConfig};
+use super::config::{
+    load_config, remove_stale_level_files, save_config, spawn_level_heartbeat, write_level_file,
+};
 use crate::protocol::worktree;
 use crate::protocol::muse_rpc::{
     ApprovalChoice, MuseHost, PollResult, SandboxMode, SerializedPoller, SessionInfo,
@@ -51,166 +54,6 @@ const CONTENT_MAX_W: f32 = 560.0;
 
 const APPROVAL_SUMMARY_MAX_CHARS: usize = 200;
 const TOOL_OUTPUT_PREVIEW_CHARS: usize = 600;
-
-/// Configuracao persistida em JSON na pasta de configuracao do SO.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AppConfig {
-    pub projects: Vec<String>,
-    pub muse_binary: String,
-    pub computer_use_level: SafetyLevel,
-    #[serde(default)]
-    pub dark_theme: bool,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            projects: Vec::new(),
-            muse_binary: default_muse_binary().to_string(),
-            computer_use_level: SafetyLevel::ObserveOnly,
-            dark_theme: false,
-        }
-    }
-}
-
-fn default_muse_binary() -> &'static str {
-    #[cfg(windows)]
-    {
-        "muse.exe"
-    }
-    #[cfg(not(windows))]
-    {
-        "muse"
-    }
-}
-
-fn app_data_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("muse-cowork-rs")
-}
-
-fn config_file_path() -> PathBuf {
-    app_data_dir().join("config.json")
-}
-
-/// Trava de instancia unica: devolve `Ok(arquivo)` (segure-o ate sair) ou `Err(())` se ja ha outra
-/// janela aberta. Qualquer outro problema com o arquivo nao impede o app de abrir.
-pub fn acquire_instance_lock() -> Result<Option<std::fs::File>, ()> {
-    let dir = app_data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let Ok(file) = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("app.lock"))
-    else {
-        return Ok(None);
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Err(()),
-        Err(_) => Ok(None),
-    }
-}
-
-/// Um arquivo por instancia do app: duas janelas nao se desligam mutuamente.
-pub fn level_state_file_path() -> PathBuf {
-    app_data_dir().join(format!("computer_use_level_{}.txt", std::process::id()))
-}
-
-/// Apaga arquivos de nivel/atividade de instancias que morreram (mais de 1 h sem batida).
-fn remove_stale_level_files() {
-    let Ok(entries) = std::fs::read_dir(app_data_dir()) else { return };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let ours = name.starts_with("computer_use_level_")
-            && (name.ends_with(".txt") || name.ends_with(".activity"));
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(3600));
-        if ours && old {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
-}
-
-/// Tarefa de fundo: bate no arquivo de nivel (prova de vida para o servidor de tela) e
-/// confere o arquivo de atividade sem tocar o disco na thread da janela.
-fn spawn_level_heartbeat(
-    rt: &Runtime,
-    ctx: egui::Context,
-    level_file: PathBuf,
-    agent_active: Arc<AtomicBool>,
-) {
-    rt.spawn(async move {
-        let activity = activity_file_path(&level_file);
-        let mut tick: u32 = 0;
-        loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            tick = tick.wrapping_add(1);
-            let (lf, af) = (level_file.clone(), activity.clone());
-            let beat = tick % 8 == 0; // a cada 2 s
-            let active = tokio::task::spawn_blocking(move || {
-                if beat {
-                    if let Ok(f) = std::fs::File::options().write(true).open(&lf) {
-                        let _ = f.set_modified(std::time::SystemTime::now());
-                    }
-                }
-                std::fs::read_to_string(af)
-                    .is_ok_and(|s| activity_is_recent(&s, now_unix_ms(), AGENT_ACTIVE_WINDOW_MS))
-            })
-            .await
-            .unwrap_or(false);
-            if agent_active.swap(active, Ordering::Relaxed) != active {
-                ctx.request_repaint();
-            }
-        }
-    });
-}
-
-/// "Observar e agir" nunca volta sozinho: exige a confirmacao de novo a cada execucao.
-fn safe_start_level(saved: SafetyLevel) -> SafetyLevel {
-    match saved {
-        SafetyLevel::ObserveAndAct => SafetyLevel::ObserveOnly,
-        other => other,
-    }
-}
-
-fn load_config() -> AppConfig {
-    let path = config_file_path();
-    let mut cfg: AppConfig = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    cfg.computer_use_level = safe_start_level(cfg.computer_use_level);
-    cfg
-}
-
-/// Grava em arquivo temporario e renomeia: uma queda no meio nao deixa o config cortado.
-fn save_config(cfg: &AppConfig) -> Result<(), String> {
-    save_config_to(&config_file_path(), cfg)
-}
-
-fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
-}
-
-fn write_level_file(path: &Path, level: SafetyLevel) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("criar pasta de estado: {e}"))?;
-    }
-    std::fs::write(path, level.as_str()).map_err(|e| format!("gravar level-file: {e}"))
-}
 
 /// Branch criado junto com o worktree `name`.
 fn worktree_branch(name: &str) -> String {
@@ -1100,9 +943,9 @@ impl MuseCoworkApp {
                 }
                 AsyncMsg::HostError(e) => {
                     self.connecting = false;
-                    self.schedule_reconnect();
                     self.banner_error = Some(e);
                     self.status_line = "Erro no host".to_string();
+                    self.schedule_reconnect();
                 }
                 AsyncMsg::HostStopped => {
                     self.host = None;
@@ -1641,6 +1484,13 @@ impl MuseCoworkApp {
         if let Some(wait) = reconnect_delay(self.retries) {
             self.retry_at = Some(Instant::now() + wait);
             self.retries += 1;
+            self.status_line = format!(
+                "Reconectando em {} s (tentativa {} de {MAX_RECONNECTS})",
+                wait.as_secs(),
+                self.retries
+            );
+        } else {
+            self.status_line = "Não consegui reconectar; use Testar e conectar em Configurações".to_string();
         }
     }
 
@@ -3042,7 +2892,6 @@ fn group_sessions<'a>(
 }
 
 /// Por quanto tempo depois da ultima ferramenta o agente ainda conta como "usando a tela".
-const AGENT_ACTIVE_WINDOW_MS: u128 = 4_000;
 /// Tentativas seguidas de reconectar o host sozinho (espera 2 s, 4 s, 8 s, ...).
 const MAX_RECONNECTS: u32 = 5;
 /// Host de pe por este tempo conta como estavel: so entao o contador de falhas volta a zero.
@@ -3179,6 +3028,9 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
 }
 #[cfg(test)]
 mod tests {
+    use crate::ui::config::safe_start_level;
+
+
     #[test]
     fn reconnect_delay_grows_and_gives_up_after_the_limit() {
         use std::time::Duration;
@@ -3188,20 +3040,6 @@ mod tests {
         assert_eq!(super::reconnect_delay(super::MAX_RECONNECTS), None);
     }
 
-    #[test]
-    fn save_config_writes_whole_file_and_leaves_no_temp() {
-        let dir = std::env::temp_dir().join(format!("muse-cfg-{}", uuid::Uuid::now_v7()));
-        let path = dir.join("config.json");
-        let mut cfg = super::AppConfig::default();
-        cfg.projects = vec!["C:/a".into()];
-        super::save_config_to(&path, &cfg).unwrap();
-        super::save_config_to(&path, &cfg).unwrap(); // sobrescrever tambem funciona
-        let back: super::AppConfig =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(back.projects, vec!["C:/a".to_string()]);
-        assert!(!path.with_extension("json.tmp").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     use super::*;
 

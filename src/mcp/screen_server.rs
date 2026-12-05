@@ -619,7 +619,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
     fn run_tool_call(&mut self, params: &Value) -> Value {
         let level = self.current_safety_level();
         if level == SafetyLevel::Off {
-            return tool_error("Computer Use desligado");
+            return tool_error("Computer Use desligado (nivel Off, ou arquivo de nivel sem batida ha mais de 10 s)");
         }
 
         let name = params

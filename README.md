@@ -64,7 +64,7 @@ O servidor MCP embutido (`--mcp-screen`) implementa tres niveis de seguranca (`S
 3. `act` (**Observar e agir**): habilita captura e input (`mouse_click`, `type_text`, `key_press`). Na UI, mudar para este nivel exige confirmacao explicita em dialogo na primeira vez da sessao.
 
 ### Troca dinamica sem reiniciar (`--level-file`)
-Quando uma sessao e iniciada com nivel diferente de `Off`, a UI registra o proprio binario em `session/start.config.mcpServers` com `--mcp-screen --level-file <caminho>`. A cada chamada `tools/list` e `tools/call`, o servidor relê esse arquivo. Quando `--level-file` esta presente, ele prevalece sobre `--level` e opera **fail-closed**: se o arquivo estiver ilegivel ou contiver texto invalido, o servidor assume `Off`.
+Quando uma sessao e iniciada com nivel diferente de `Off`, a UI registra o proprio binario em `session/start.config.mcpServers` com `--mcp-screen --level-file <caminho>`. A cada chamada `tools/list` e `tools/call`, o servidor relê esse arquivo. Quando `--level-file` esta presente, ele prevalece sobre `--level` e opera **fail-closed**: se o arquivo estiver ilegivel ou contiver texto invalido, o servidor assume `Off`. Tambem assume `Off` se o arquivo ficar mais de 10 s sem ser tocado (data de modificacao): o app faz essa batida a cada 2 s e, se morrer, a permissao fecha sozinha. Quem usa `--level-file` fora do app precisa tocar o arquivo de tempos em tempos. Cada janela usa o proprio arquivo (`computer_use_level_<pid>.txt`).
 
 ### Limites do Wayland (Linux)
 Em sessoes Wayland puras:
