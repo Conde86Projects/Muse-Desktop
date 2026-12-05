@@ -1,2 +1,4 @@
 target/
 _ref_muse_desktop/
+.claude/
+.ux-doctor/
