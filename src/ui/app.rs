@@ -611,6 +611,31 @@ enum AttachKind {
     Path(String),
 }
 
+/// Transforma o erro cru do host em uma frase com causa e proximo passo. A primeira linha e a
+/// mensagem; depois de `\n` vem o detalhe tecnico, que o aviso mostra em letra menor.
+fn friendly_error(action: &str, raw: &str) -> String {
+    let cause = if raw.contains("timed out") {
+        "o host demorou demais para responder"
+    } else if raw.contains("write failed") || raw.contains("dropped") || raw.contains("EOF") {
+        "o host não está respondendo"
+    } else {
+        ""
+    };
+    if cause.is_empty() {
+        format!("Não consegui {action}. Tente de novo; se continuar, reconecte o host.\nDetalhe: {raw}")
+    } else {
+        format!("Não consegui {action}: {cause}. Tente de novo ou reconecte o host.\nDetalhe: {raw}")
+    }
+}
+
+/// Acrescenta `note` ao fim da primeira linha (a mensagem), antes do detalhe tecnico.
+fn with_note(error: &str, note: &str) -> String {
+    match error.split_once('\n') {
+        Some((head, detail)) => format!("{head} {note}\n{detail}"),
+        None => format!("{error} {note}"),
+    }
+}
+
 /// Busca o catalogo de modelos quando a sessao ativa mudou, e tenta de novo depois de uma
 /// falha so quando o prazo do `retry_at` passar (evita repetir a cada quadro).
 fn should_fetch_models(
@@ -903,7 +928,7 @@ impl MuseCoworkApp {
                         }
                     }
                     Err(e) => {
-                        self.banner_error = Some(format!("Não troquei o modelo: {e}"));
+                        self.banner_error = Some(friendly_error("trocar o modelo", &e));
                         self.models_for = None; // recarrega o estado real do host
                     }
                 },
@@ -1021,7 +1046,7 @@ impl MuseCoworkApp {
                         });
                     self.sent_drafts.remove(&id);
                     self.banner_error = Some(if back {
-                        format!("{error}. Sua mensagem voltou para o campo.")
+                        with_note(&error, "Sua mensagem voltou para o campo.")
                     } else {
                         error
                     });
@@ -1099,7 +1124,7 @@ impl MuseCoworkApp {
                             .append_tool_chunk(&session_id, &item_id, &chunk, next_offset, has_more);
                     }
                     Err(err) => {
-                        self.banner_error = Some(format!("Erro ao carregar saída: {err}"));
+                        self.banner_error = Some(friendly_error("carregar a saída da ferramenta", &err));
                     }
                 },
                 AsyncMsg::StatusNotice(msg) => {
@@ -1244,7 +1269,7 @@ impl MuseCoworkApp {
                         })
                         .await;
                     }
-                    let _ = tx.send(AsyncMsg::SendError(format!("session/start falhou: {e}")));
+                    let _ = tx.send(AsyncMsg::SendError(friendly_error("criar a sessão", &e)));
                 }
             }
         });
@@ -1319,7 +1344,7 @@ impl MuseCoworkApp {
                     let _ = tx.send(AsyncMsg::TurnStartFailed {
                         session_id,
                         id: send_id,
-                        error: format!("turn/start falhou: {e}"),
+                        error: friendly_error("enviar a mensagem", &e),
                     });
                 }
             }
@@ -1412,7 +1437,7 @@ impl MuseCoworkApp {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             if let Err(e) = host.resume_session(&session_id).await {
-                let _ = tx.send(AsyncMsg::SendError(format!("session/resume falhou: {e}")));
+                let _ = tx.send(AsyncMsg::SendError(friendly_error("retomar a sessão", &e)));
                 return;
             }
             if has_history {
@@ -1424,7 +1449,7 @@ impl MuseCoworkApp {
                     let _ = tx.send(AsyncMsg::SessionHistory { session_id, entries });
                 }
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::SendError(format!("session/read falhou: {e}")));
+                    let _ = tx.send(AsyncMsg::SendError(friendly_error("carregar o histórico da sessão", &e)));
                 }
             }
         });
@@ -1446,7 +1471,7 @@ impl MuseCoworkApp {
             if let Err(e) = host.interrupt(&session_id, None).await {
                 let _ = tx.send(AsyncMsg::InterruptFailed {
                     session_id,
-                    error: format!("turn/interrupt falhou: {e}"),
+                    error: friendly_error("interromper o turno", &e),
                 });
             }
         });
@@ -1549,8 +1574,9 @@ impl MuseCoworkApp {
                         let tx = self.tx.clone();
                         self.rt.spawn(async move {
                             if let Err(e) = host.set_approval_mode(&sid, &mode).await {
-                                let _ = tx.send(AsyncMsg::SendError(format!(
-                                    "setApprovalMode falhou: {e}"
+                                let _ = tx.send(AsyncMsg::SendError(friendly_error(
+                                    "mudar o modo de aprovação",
+                                    &e,
                                 )));
                             } else {
                                 let _ = tx.send(AsyncMsg::StatusNotice(format!(
@@ -1810,7 +1836,17 @@ impl MuseCoworkApp {
                         .corner_radius(4.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.colored_label(danger_red(), err);
+                                let (head, detail) = match err.split_once('\n') {
+                                    Some((h, d)) => (h.to_string(), Some(d.to_string())),
+                                    None => (err.clone(), None),
+                                };
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((ui.available_width() - 80.0).max(120.0));
+                                    ui.colored_label(danger_red(), head);
+                                    if let Some(d) = detail {
+                                        ui.label(egui::RichText::new(d).small().color(text_muted()));
+                                    }
+                                });
                                 if ui.add(egui::Button::new("Fechar").min_size(egui::vec2(64.0, 28.0))).clicked() {
                                     self.banner_error = None;
                                 }
@@ -2031,9 +2067,18 @@ impl MuseCoworkApp {
                             ui.horizontal_wrapped(|ui| {
                                 for (i, a) in self.attachments.iter().enumerate() {
                                     let label = format!("{}  ×", a.name);
+                                    let kind = match a.kind {
+                                        AttachKind::Image { .. } => "Imagem enviada junto com a mensagem.",
+                                        AttachKind::Path(_) => {
+                                            "Documento: o agente recebe o caminho do arquivo, não o conteúdo."
+                                        }
+                                    };
                                     if ui
-                                        .add(egui::Button::new(egui::RichText::new(label).small()))
-                                        .on_hover_text("Remover anexo")
+                                        .add(
+                                            egui::Button::new(egui::RichText::new(label).small())
+                                                .min_size(egui::vec2(0.0, 28.0)),
+                                        )
+                                        .on_hover_text(format!("{kind}\nClique para remover."))
                                         .clicked()
                                     {
                                         remove_attachment = Some(i);
@@ -2105,7 +2150,7 @@ impl MuseCoworkApp {
                                 ui.add_enabled_ui(has_session && !running && !self.models.is_empty(), |ui| {
                                     egui::ComboBox::from_id_salt("model_combo")
                                         .selected_text(current)
-                                        .width(170.0)
+                                        .width(220.0)
                                         .show_ui(ui, |ui| {
                                             for m in &self.models {
                                                 if ui.selectable_label(m.active, &m.label).clicked()
@@ -2114,7 +2159,11 @@ impl MuseCoworkApp {
                                                     chosen_model = Some(m.clone());
                                                 }
                                             }
-                                        });
+                                        })
+                                        .response
+                                        .on_disabled_hover_text(
+                                            "Disponível com uma sessão aberta, sem turno em andamento e com a lista de modelos carregada.",
+                                        );
                                 });
                             });
                         });
@@ -2567,6 +2616,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn friendly_error_gives_cause_and_next_step_and_keeps_the_raw_detail() {
+        let t = friendly_error("enviar a mensagem", "MSP request timed out: turn/start");
+        let (head, detail) = t.split_once('\n').unwrap();
+        assert!(head.starts_with("Não consegui enviar a mensagem: o host demorou demais"));
+        assert!(head.contains("reconecte"));
+        assert_eq!(detail, "Detalhe: MSP request timed out: turn/start");
+        // Erro com motivo proprio do host: sem causa inventada.
+        let t = friendly_error("criar a sessão", "approval_mode_ceiling");
+        assert!(t.starts_with("Não consegui criar a sessão. Tente de novo"));
+        assert!(t.contains("Detalhe: approval_mode_ceiling"));
+    }
+
+    #[test]
+    fn note_goes_on_the_first_line_before_the_detail() {
+        assert_eq!(with_note("A\nDetalhe: x", "N."), "A N.\nDetalhe: x");
+        assert_eq!(with_note("A", "N."), "A N.");
+    }
     #[test]
     fn models_are_refetched_after_a_failure_only_once_the_retry_time_passes() {
         let now = Instant::now();

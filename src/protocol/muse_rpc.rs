@@ -1311,11 +1311,11 @@ fn parse_session_info(v: &Value) -> SessionInfo {
         .map(str::to_string)
         .unwrap_or_else(|| {
             if session_id.chars().count() > 8 {
-                format!("Sessao {}", session_id.chars().take(8).collect::<String>())
+                format!("Sessão {}", session_id.chars().take(8).collect::<String>())
             } else if !session_id.is_empty() {
-                format!("Sessao {session_id}")
+                format!("Sessão {session_id}")
             } else {
-                "Nova sessao".to_string()
+                "Nova sessão".to_string()
             }
         });
     SessionInfo {
@@ -2296,7 +2296,7 @@ mod tests {
     #[test]
     fn session_title_with_multibyte_id_does_not_panic() {
         let info = parse_session_info(&json!({"sessionId": "a\u{e9}\u{e9}\u{e9}\u{e9}"}));
-        assert!(info.title.starts_with("Sessao"));
+        assert!(info.title.starts_with("Sessão"));
     }
 
     #[tokio::test]
