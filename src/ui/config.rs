@@ -90,7 +90,7 @@ pub(crate) fn remove_stale_level_files() {
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let ours = name.starts_with("computer_use_level_")
-            && (name.ends_with(".txt") || name.ends_with(".activity"));
+            && (name.ends_with(".txt") || name.ends_with(".activity") || name.ends_with(".click"));
         let old = e
             .metadata()
             .and_then(|m| m.modified())

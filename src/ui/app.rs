@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-use crate::mcp::screen_server::{activity_file_path, SafetyLevel};
+use crate::mcp::screen_server::{activity_file_path, click_file_path, SafetyLevel};
 pub use super::config::{acquire_instance_lock, level_state_file_path, AppConfig};
 use super::config::{
     load_config, remove_stale_level_files, save_config, spawn_level_heartbeat, write_level_file,
@@ -818,6 +818,7 @@ impl MuseCoworkApp {
         let level_file = level_state_file_path();
         remove_stale_level_files();
         let _ = write_level_file(&level_file, config.computer_use_level);
+        let agent_overlay = super::overlay::AgentOverlay::spawn(click_file_path(&level_file));
         let agent_active = Arc::new(AtomicBool::new(false));
         spawn_level_heartbeat(&rt, cc.egui_ctx.clone(), level_file.clone(), agent_active.clone());
         let selected_project = config.projects.first().cloned();
@@ -828,7 +829,7 @@ impl MuseCoworkApp {
             config,
             level_file,
             agent_active,
-            agent_overlay: super::overlay::AgentOverlay::spawn(),
+            agent_overlay,
             retries: 0,
             retry_at: None,
             connected_at: None,
@@ -2607,6 +2608,7 @@ impl eframe::App for MuseCoworkApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = std::fs::remove_file(&self.level_file);
         let _ = std::fs::remove_file(activity_file_path(&self.level_file));
+        let _ = std::fs::remove_file(click_file_path(&self.level_file));
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

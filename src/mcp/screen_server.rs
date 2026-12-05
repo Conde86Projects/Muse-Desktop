@@ -601,6 +601,13 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         }
     }
 
+    /// Avisa a UI de onde o agente clicou (ela desenha o ponteiro azul); coordenada de tela.
+    fn mark_click(&self, x: i32, y: i32) {
+        if let Some(level_file) = &self.config.level_file {
+            let _ = std::fs::write(click_file_path(level_file), format!("{x} {y} {}", now_unix_ms()));
+        }
+    }
+
     fn handle_tool_call(&mut self, params: &Value) -> Value {
         let active = self.current_safety_level() != SafetyLevel::Off;
         if active {
@@ -733,6 +740,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             return tool_error(&e.to_string());
         }
 
+        self.mark_click(rx.saturating_add(self.origin.0), ry.saturating_add(self.origin.1));
         json!({
             "content": [{"type": "text", "text": format!("clique {button_str} em ({rx}, {ry})")}],
             "isError": false
@@ -821,6 +829,20 @@ pub fn activity_file_path(level_file: &Path) -> PathBuf {
 
 /// O app "bate" no arquivo de nivel a cada poucos segundos; sem batida o app morreu e o nivel vale `Off`.
 pub const LEVEL_FILE_STALE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Arquivo onde o servidor grava o ultimo clique: "x y hora_em_ms".
+pub fn click_file_path(level_file: &Path) -> PathBuf {
+    level_file.with_extension("click")
+}
+
+/// Le o conteudo do arquivo de clique: `(x, y, hora_em_ms)`.
+pub fn parse_click(stamp: &str) -> Option<(i32, i32, u128)> {
+    let mut it = stamp.split_whitespace();
+    let x = it.next()?.parse().ok()?;
+    let y = it.next()?.parse().ok()?;
+    let at = it.next()?.parse().ok()?;
+    it.next().is_none().then_some((x, y, at))
+}
 
 pub fn now_unix_ms() -> u128 {
     std::time::SystemTime::now()
@@ -1222,6 +1244,37 @@ mod tests {
             .unwrap();
         assert_eq!(read_level_file_fail_closed(&tmp), SafetyLevel::Off);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn click_stamp_roundtrips_and_rejects_garbage() {
+        assert_eq!(parse_click("2284 672 1796487569935"), Some((2284, 672, 1796487569935)));
+        assert_eq!(parse_click("-5 10 99
+"), Some((-5, 10, 99)));
+        assert_eq!(parse_click(""), None);
+        assert_eq!(parse_click("1 2"), None);
+        assert_eq!(parse_click("a b c"), None);
+        assert_eq!(parse_click("1 2 3 4"), None);
+    }
+
+    #[test]
+    fn mouse_click_leaves_its_position_for_the_ui() {
+        let tmp = std::env::temp_dir().join(format!("muse_click_test_{}.txt", uuid::Uuid::now_v7()));
+        std::fs::write(&tmp, "act").unwrap();
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, Some(tmp.clone()), 800, 600);
+        let r = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "mouse_click", "arguments": {"x": 10, "y": 20}}
+            }))
+            .unwrap();
+        assert_eq!(r["result"]["isError"], false);
+        let stamp = std::fs::read_to_string(click_file_path(&tmp)).unwrap();
+        let (x, y, at) = parse_click(&stamp).unwrap();
+        assert_eq!((x, y), (10, 20));
+        assert!(now_unix_ms().saturating_sub(at) < 5_000);
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(click_file_path(&tmp));
     }
 
     #[test]
