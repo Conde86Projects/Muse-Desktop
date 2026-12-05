@@ -810,6 +810,9 @@ pub struct MuseCoworkApp {
     pending_act_dialog: bool,
     settings_open: bool,
     pending_kill_dialog: bool,
+    /// Liga a conexao automatica; apos uma falha so volta quando o usuario muda algo.
+    auto_connect: bool,
+    connecting: bool,
     models: Vec<ModelChoice>,
     models_for: Option<String>,
     attachments: Vec<Attachment>,
@@ -859,6 +862,8 @@ impl MuseCoworkApp {
             pending_act_dialog: false,
             settings_open: false,
             pending_kill_dialog: false,
+            auto_connect: true,
+            connecting: false,
             models: Vec::new(),
             models_for: None,
             attachments: Vec::new(),
@@ -943,6 +948,7 @@ impl MuseCoworkApp {
                     poller,
                     sessions,
                 } => {
+                    self.connecting = false;
                     self.status_line = format!(
                         "Conectado: {} {} ({workspace})",
                         host.info.server_name, host.info.server_version
@@ -976,6 +982,7 @@ impl MuseCoworkApp {
                     self.kick_poll();
                 }
                 AsyncMsg::HostError(e) => {
+                    self.connecting = false;
                     self.banner_error = Some(e);
                     self.status_line = "Erro no host".to_string();
                 }
@@ -1161,6 +1168,8 @@ impl MuseCoworkApp {
         let tx = self.tx.clone();
         let old_host = self.host.take();
         self.poller = None;
+        self.connecting = true;
+        self.banner_error = None;
         self.status_line = format!("Conectando a '{binary}' em {workspace}...");
 
         self.rt.spawn(async move {
@@ -1605,6 +1614,23 @@ impl MuseCoworkApp {
                 if bin_resp.lost_focus() {
                     save_config(&self.config);
                 }
+                ui.horizontal(|ui| {
+                    let can_test = self.selected_project.is_some() && !self.connecting;
+                    if ui.add_enabled(can_test, egui::Button::new("Testar e conectar")).clicked() {
+                        save_config(&self.config);
+                        if let Some(proj) = self.selected_project.clone() {
+                            self.connect_host(proj);
+                        }
+                    }
+                    if self.selected_project.is_none() {
+                        ui.label(egui::RichText::new("Adicione um projeto para testar.").small().color(text_muted()));
+                    }
+                });
+                if !connected_for_test(self) {
+                    if let Some(err) = &self.banner_error {
+                        ui.label(egui::RichText::new(err.lines().next().unwrap_or("")).small().color(danger_red()));
+                    }
+                }
                 ui.checkbox(&mut self.isolate_worktree, "Isolar cada sessão em git worktree");
 
                 ui.add_space(8.0);
@@ -1638,6 +1664,7 @@ impl MuseCoworkApp {
                         if !p.is_empty() && !self.config.projects.contains(&p) {
                             self.config.projects.push(p.clone());
                             self.selected_project = Some(p);
+                            self.auto_connect = true;
                             self.new_project_input.clear();
                             save_config(&self.config);
                         }
@@ -1685,6 +1712,8 @@ impl MuseCoworkApp {
                         ui.label(
                             egui::RichText::new(if connected {
                                 "Host conectado"
+                            } else if self.connecting {
+                                "Conectando…"
                             } else {
                                 "Host desconectado"
                             })
@@ -1752,6 +1781,7 @@ impl MuseCoworkApp {
                         let sel = self.selected_project.as_deref() == Some(proj.as_str());
                         if ui.selectable_label(sel, project_name(&proj)).clicked() {
                             self.selected_project = Some(proj);
+                            self.auto_connect = true;
                         }
                     }
                 });
@@ -1760,26 +1790,27 @@ impl MuseCoworkApp {
             let same_workspace = self.selected_project.is_some()
                 && self.host_workspace == self.selected_project
                 && connected;
-            let (label, enabled) = if same_workspace {
-                ("+ Nova sessão", true)
-            } else {
-                ("Conectar", self.selected_project.is_some())
-            };
-            // So um botao cheio por vez: com uma sessao aberta o preenchido e o "Enviar".
-            let filled = !same_workspace || self.active_session_id.is_none();
-            let btn = if filled {
-                egui::Button::new(egui::RichText::new(label).color(bg_root()).strong())
-                    .fill(accent_ink())
-            } else {
-                egui::Button::new(label)
-            }
-            .min_size(egui::vec2(width, 34.0));
-            if ui.add_enabled(enabled, btn).clicked() {
-                if same_workspace {
-                    self.start_new_session();
-                } else if let Some(proj) = self.selected_project.clone() {
-                    self.connect_host(proj);
+            // Sem botao de conectar: o app conecta sozinho; falhas se resolvem em Configuracoes.
+            if same_workspace {
+                // So um botao cheio por vez: com uma sessao aberta o preenchido e o "Enviar".
+                let btn = if self.active_session_id.is_none() {
+                    egui::Button::new(egui::RichText::new("+ Nova sessão").color(bg_root()).strong())
+                        .fill(accent_ink())
+                } else {
+                    egui::Button::new("+ Nova sessão")
                 }
+                .min_size(egui::vec2(width, 34.0));
+                if ui.add(btn).clicked() {
+                    self.start_new_session();
+                }
+            } else if self.connecting {
+                ui.label(egui::RichText::new("Conectando ao Muse…").small().color(warn_amber()));
+            } else {
+                ui.label(
+                    egui::RichText::new("Sem conexão. Veja Configurações › Programa muse.")
+                        .small()
+                        .color(danger_red()),
+                );
             }
         }
 
@@ -2450,6 +2481,16 @@ impl eframe::App for MuseCoworkApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_async_messages();
+        if self.auto_connect && !self.connecting {
+            if let Some(proj) = self.selected_project.clone() {
+                let ok = self.host.as_ref().is_some_and(|h| h.is_alive())
+                    && self.host_workspace.as_deref() == Some(proj.as_str());
+                if !ok {
+                    self.auto_connect = false;
+                    self.connect_host(proj);
+                }
+            }
+        }
         let settings_was_open = self.settings_open;
 
         // Atalho global Esc -> turn/interrupt
@@ -2510,6 +2551,10 @@ fn content_column(avail: f32) -> (f32, f32) {
 
 fn section_label(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(15.0).strong());
+}
+
+fn connected_for_test(app: &MuseCoworkApp) -> bool {
+    app.host.as_ref().is_some_and(|h| h.is_alive())
 }
 
 fn status_dot(ui: &mut egui::Ui, on: bool) {
