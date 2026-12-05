@@ -22,6 +22,8 @@ use crate::protocol::muse_rpc::{
 const BG_ROOT: egui::Color32 = egui::Color32::from_rgb(0x0f, 0x13, 0x18);
 const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(0x17, 0x1c, 0x22);
 const BG_ELEVATED: egui::Color32 = egui::Color32::from_rgb(0x1f, 0x26, 0x2e);
+/// Borda de campos e botoes: 3:1 ou mais contra os paineis (a subtle e so decorativa).
+const BORDER_CONTROL: egui::Color32 = egui::Color32::from_rgb(0x6b, 0x7c, 0x8f);
 const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(0x2d, 0x37, 0x42);
 const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0xe6, 0xed, 0xf3);
 const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(0x94, 0xa3, 0xb8);
@@ -1848,13 +1850,25 @@ fn apply_high_contrast_dark_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_fill = BG_PANEL;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.inactive.bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_CONTROL);
     visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x27, 0x31, 0x3b);
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_CYAN);
     visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0x16, 0x4e, 0x63);
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_EMERALD);
     visuals.window_corner_radius = egui::CornerRadius::same(6);
     ctx.set_visuals(visuals);
+    // Escala propria: o padrao do egui tem texto "small" de 9 px, pequeno demais para ler.
+    ctx.style_mut(|style| {
+        use egui::{FontFamily::{Monospace, Proportional}, FontId, TextStyle};
+        style.text_styles = [
+            (TextStyle::Heading, FontId::new(18.0, Proportional)),
+            (TextStyle::Body, FontId::new(14.0, Proportional)),
+            (TextStyle::Button, FontId::new(14.0, Proportional)),
+            (TextStyle::Small, FontId::new(12.0, Proportional)),
+            (TextStyle::Monospace, FontId::new(13.0, Monospace)),
+        ]
+        .into();
+    });
 }
 
 #[cfg(test)]
