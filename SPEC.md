@@ -54,8 +54,8 @@ Mapeamento UI -> host: `ask` -> `promptUnmatched`, `workspace` -> `onRequest`, `
 ## Success Criteria
 - [ ] `cargo test` passa (55 testes lib + `mcp_stdio`), `real_host` passa com `muse` real no PATH.
 - [ ] Os 16 passos de `docs/TESTE-REAL.md` passam no Windows; captura/input degradam sem panico no Wayland sem display.
-- [ ] Trocar modo em Configuracoes atualiza a sessao ativa via `session/setApprovalMode` e vale para novas sessoes.
+- [ ] Trocar modo em Configuracoes atualiza a sessao ativa via `session/setApprovalMode` e vale para novas sessoes; se o host recusar, a seleção volta ao modo anterior com mensagem clara.
 - [ ] `cargo clippy --all-targets -- -D warnings` sem avisos.
 
 ## Open Questions
-- O host deve aplicar `approval_mode_ceiling` tambem em `session/setApprovalMode` (hoje so `session/start` tem retry)? Comportamento com `yolo` sob teto ainda nao observado contra host real.
+- Nenhuma no momento. `approval_mode_ceiling` em `session/setApprovalMode`: a troca mostra "o host não permite esse modo" e a seleção volta ao modo anterior (`reverted_approval_mode`); `session/start` mantem o retry silencioso sem `approvalMode`. Falta observar contra host real com teto.

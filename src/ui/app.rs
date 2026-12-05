@@ -616,6 +616,11 @@ enum AttachKind {
 /// Transforma o erro cru do host em uma frase com causa e proximo passo. A primeira linha e a
 /// mensagem; depois de `\n` vem o detalhe tecnico, que o aviso mostra em letra menor.
 fn friendly_error(action: &str, raw: &str) -> String {
+    if raw.contains("approval_mode_ceiling") || raw.contains("approval mode ceiling") {
+        return format!(
+            "O host não permite esse modo de aprovação neste ambiente. Escolha outro modo.\nDetalhe: {raw}"
+        );
+    }
     let cause = if raw.contains("timed out") {
         "o host demorou demais para responder"
     } else if raw.contains("write failed") || raw.contains("dropped") || raw.contains("EOF") {
@@ -627,6 +632,16 @@ fn friendly_error(action: &str, raw: &str) -> String {
         format!("Não consegui {action}. Tente de novo; se continuar, reconecte o host.\nDetalhe: {raw}")
     } else {
         format!("Não consegui {action}: {cause}. Tente de novo ou reconecte o host.\nDetalhe: {raw}")
+    }
+}
+
+/// Modo a mostrar quando a troca de aprovacao falhou: volta ao anterior, salvo se o
+/// usuario ja escolheu outro modo enquanto o host respondia.
+fn reverted_approval_mode(current: &str, attempted: &str, prev: &str) -> String {
+    if current == attempted {
+        prev.to_string()
+    } else {
+        current.to_string()
     }
 }
 
@@ -762,6 +777,11 @@ enum AsyncMsg {
     },
     PollCompleted(PollResult),
     SendError(String),
+    ApprovalModeFailed {
+        attempted: String,
+        prev_mode: String,
+        error: String,
+    },
     WorktreeRemoved {
         session_id: String,
         result: Result<(), String>,
@@ -1029,6 +1049,15 @@ impl MuseCoworkApp {
                 }
                 AsyncMsg::SendError(e) => {
                     self.banner_error = Some(e);
+                }
+                AsyncMsg::ApprovalModeFailed {
+                    attempted,
+                    prev_mode,
+                    error,
+                } => {
+                    self.approval_mode =
+                        reverted_approval_mode(&self.approval_mode, &attempted, &prev_mode);
+                    self.banner_error = Some(error);
                 }
                 AsyncMsg::WorktreeRemoved { session_id, result } => match result {
                     Ok(()) => {
@@ -1588,13 +1617,15 @@ impl MuseCoworkApp {
                         (self.host.clone(), self.active_session_id.clone())
                     {
                         let mode = self.approval_mode.clone();
+                        let prev = prev_mode.clone();
                         let tx = self.tx.clone();
                         self.rt.spawn(async move {
                             if let Err(e) = host.set_approval_mode(&sid, &mode).await {
-                                let _ = tx.send(AsyncMsg::SendError(friendly_error(
-                                    "mudar o modo de aprovação",
-                                    &e,
-                                )));
+                                let _ = tx.send(AsyncMsg::ApprovalModeFailed {
+                                    attempted: mode,
+                                    prev_mode: prev,
+                                    error: friendly_error("mudar o modo de aprovação", &e),
+                                });
                             } else {
                                 let _ = tx.send(AsyncMsg::StatusNotice(format!(
                                     "Modo de aprovação alterado para '{}'", approval_label(&mode)
@@ -2676,10 +2707,20 @@ mod tests {
         assert!(head.starts_with("Não consegui enviar a mensagem: o host demorou demais"));
         assert!(head.contains("reconecte"));
         assert_eq!(detail, "Detalhe: MSP request timed out: turn/start");
-        // Erro com motivo proprio do host: sem causa inventada.
+        // Teto do host: orienta a escolher outro modo, sem mandar reconectar.
         let t = friendly_error("criar a sessão", "approval_mode_ceiling");
-        assert!(t.starts_with("Não consegui criar a sessão. Tente de novo"));
-        assert!(t.contains("Detalhe: approval_mode_ceiling"));
+        let (head, detail) = t.split_once('\n').unwrap();
+        assert!(head.contains("não permite esse modo"));
+        assert!(head.contains("Escolha outro modo"));
+        assert!(!head.contains("reconecte"));
+        assert_eq!(detail, "Detalhe: approval_mode_ceiling");
+    }
+
+    #[test]
+    fn failed_approval_switch_restores_the_previous_mode() {
+        assert_eq!(reverted_approval_mode("yolo", "yolo", "ask"), "ask");
+        // Usuario mudou de novo enquanto o host respondia: mantem a escolha nova.
+        assert_eq!(reverted_approval_mode("workspace", "yolo", "ask"), "workspace");
     }
 
     #[test]
