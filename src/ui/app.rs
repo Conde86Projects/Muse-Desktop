@@ -569,6 +569,8 @@ struct ModelChoice {
     active: bool,
 }
 
+const MODELS_ERROR_PREFIX: &str = "Não consegui listar os modelos";
+
 /// Le `models[]` de `model/list`; linhas sem `modelId` sao ignoradas.
 fn parse_models(res: &Value) -> Vec<ModelChoice> {
     let text = |m: &Value, keys: &[&str]| {
@@ -908,10 +910,13 @@ impl MuseCoworkApp {
                             Ok(models) => {
                                 self.models = models;
                                 self.models_retry_at = None;
+                                if self.status_line.starts_with(MODELS_ERROR_PREFIX) {
+                                    self.status_line.clear();
+                                }
                             }
                             Err(e) => {
                                 self.models.clear();
-                                self.status_line = format!("Não consegui listar os modelos: {e}");
+                                self.status_line = format!("{MODELS_ERROR_PREFIX}: {e}");
                                 // Tenta de novo em 3 s: uma falha logo apos conectar e comum.
                                 self.models_for = None;
                                 self.models_retry_at = Some(Instant::now() + Duration::from_secs(3));
@@ -1367,6 +1372,9 @@ impl MuseCoworkApp {
         self.models.clear();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
+            // O host so responde `model/list` de sessao carregada; retomar antes evita o erro
+            // `sessionNotLoaded` ao abrir uma sessao antiga logo apos conectar.
+            let _ = host.resume_session(&sid).await;
             let result = host
                 .request("model/list", json!({ "sessionId": sid }))
                 .await
@@ -2911,5 +2919,91 @@ mod tests {
             terminal: Some("completed".to_string()),
         });
         assert!(!state.any_running());
+    }
+    fn status(session: &str, running: bool, terminal: Option<&str>) -> UiEvent {
+        UiEvent::Status { session: session.into(), running, terminal: terminal.map(Into::into) }
+    }
+
+    #[test]
+    fn host_exit_clears_running_state_and_notes_every_session() {
+        let mut state = ChatState::default();
+        state.apply(status("s1", true, None));
+        state.start_begin("s2");
+        state.stopping_sessions.insert("s1".into());
+        state.push_user_message("s1", "oi".into());
+        state.push_user_message("s2", "oi".into());
+
+        state.apply(UiEvent::HostExited { stderr_tail: vec!["boom".into()] });
+
+        assert!(!state.any_running());
+        assert!(state.stopping_sessions.is_empty());
+        for id in ["s1", "s2"] {
+            let last = state.entries_by_session[id].last().unwrap();
+            assert!(matches!(last, ChatEntry::SystemNotice { text } if text.contains("boom")));
+        }
+        assert_eq!(state.last_host_exit, Some(vec!["boom".to_string()]));
+    }
+
+    #[test]
+    fn stopping_flag_ends_only_on_terminal_status() {
+        let mut state = ChatState::default();
+        state.apply(status("s1", true, None));
+        state.stopping_sessions.insert("s1".into());
+        state.apply(status("s1", false, None));
+        assert!(state.stopping_sessions.contains("s1"));
+        state.apply(status("s1", false, Some("cancelled")));
+        assert!(state.stopping_sessions.is_empty());
+    }
+
+    #[test]
+    fn tool_output_ref_marks_more_and_first_chunk_replaces_the_delta() {
+        let mut state = ChatState::default();
+        state.apply(UiEvent::ToolOutput {
+            session: "s1".into(),
+            item: "t1".into(),
+            delta: "abc".into(),
+            output_ref: None,
+        });
+        state.apply(UiEvent::ItemDone {
+            session: "s1".into(),
+            item: "t1".into(),
+            kind: "tool".into(),
+            output_ref: Some("ref1".into()),
+        });
+        state.append_tool_chunk("s1", "t1", "abcdef", 6, false);
+        match &state.entries_by_session["s1"][0] {
+            ChatEntry::Tool { text, output_ref, loaded_bytes, has_more, .. } => {
+                assert_eq!(text, "abcdef");
+                assert_eq!(output_ref.as_deref(), Some("ref1"));
+                assert_eq!(*loaded_bytes, 6);
+                assert!(!has_more);
+            }
+            other => panic!("esperava Tool, veio {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_input_request_is_ignored() {
+        let mut state = ChatState::default();
+        let req = || UiEvent::InputRequest {
+            session: "s1".into(),
+            input_id: "i1".into(),
+            tool_name: "ask".into(),
+            questions: vec![],
+        };
+        state.apply(req());
+        state.apply(req());
+        assert_eq!(state.input_prompts.len(), 1);
+    }
+
+    #[test]
+    fn overlapping_sends_keep_session_running_until_all_finish() {
+        let mut state = ChatState::default();
+        let a = state.start_begin("s1");
+        let b = state.start_begin("s1");
+        state.start_done("s1", a);
+        assert!(state.is_running("s1"));
+        state.start_failed("s1", b);
+        assert!(!state.is_running("s1"));
     }
 }
