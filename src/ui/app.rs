@@ -44,10 +44,12 @@ fn text_primary() -> egui::Color32 { pick((0x11, 0x11, 0x11), (0xee, 0xee, 0xef)
 fn text_muted() -> egui::Color32 { pick((0x6b, 0x6b, 0x67), (0xa1, 0xa1, 0xa6)) }
 /// Tinta principal: botoes primarios (texto na cor do fundo) e titulos.
 fn accent_ink() -> egui::Color32 { pick((0x11, 0x11, 0x11), (0xee, 0xee, 0xef)) }
-/// Azul do Muse, a unica cor de destaque para acoes. E o mesmo azul da seta do
-/// overlay do agente (59, 130, 246). O mesmo azul nos dois temas, sempre com
-/// letra branca por cima, como o Adrian pediu.
-fn accent_blue() -> egui::Color32 { pick((0x3b, 0x82, 0xf6), (0x3b, 0x82, 0xf6)) }
+/// Azul do Muse para preenchimentos (botoes): letra branca por cima passa de 4,5:1 (5,17:1).
+/// A seta do overlay do agente segue no azul mais claro (59, 130, 246).
+fn accent_blue() -> egui::Color32 { pick((0x25, 0x63, 0xeb), (0x25, 0x63, 0xeb)) }
+/// Azul para texto, links e contornos: no claro o mesmo do botao (5,17:1 sobre branco),
+/// no escuro o mais claro (5,35:1 sobre o fundo).
+fn accent_link() -> egui::Color32 { pick((0x25, 0x63, 0xeb), (0x3b, 0x82, 0xf6)) }
 /// Texto sobre o azul do Muse: sempre branco.
 fn on_accent() -> egui::Color32 { egui::Color32::WHITE }
 
@@ -64,7 +66,7 @@ fn secondary_button(label: &str) -> egui::Button<'_> {
         .corner_radius(egui::CornerRadius::same(8))
 }
 fn ghost_button(label: &str) -> egui::Button<'_> {
-    egui::Button::new(egui::RichText::new(label).color(accent_blue()))
+    egui::Button::new(egui::RichText::new(label).color(accent_link()))
         .frame(false)
         .corner_radius(egui::CornerRadius::same(8))
 }
@@ -186,12 +188,40 @@ pub fn truncate_summary(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Formata o rotulo do botao de escolha de aprovacao com escopo visivel.
+fn is_denial(choice: &ApprovalChoice) -> bool {
+    let text = format!("{} {}", choice.label, choice.decision.as_deref().unwrap_or("")).to_lowercase();
+    ["reject", "deny", "negar", "recus"].iter().any(|w| text.contains(w))
+}
+
+/// Rotulo do botao de aprovacao em portugues; sem escopo conhecido mantem o texto do host.
 pub fn format_approval_choice_label(choice: &ApprovalChoice) -> String {
-    match choice.scope.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(scope) => format!("{} [{scope}]", choice.label),
+    let scope = choice.scope.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if is_denial(choice) {
+        return "Negar".to_string();
+    }
+    match scope {
+        Some("once") => "Permitir uma vez".to_string(),
+        Some("session") => "Permitir nesta sessão".to_string(),
+        Some("localPersistent") => "Sempre permitir esta ferramenta".to_string(),
+        Some(other) => format!("{} [{other}]", choice.label),
         None => choice.label.clone(),
     }
+}
+
+/// Frase do cartao de aprovacao: ferramentas de tela em linguagem simples, as outras pelo nome.
+fn approval_title(tool_name: &str) -> String {
+    let action = match tool_name.strip_prefix("mcp__muse_cowork_screen__") {
+        Some("take_screenshot") => "ver a tela",
+        Some("mouse_click") => "clicar com o mouse",
+        Some("type_text") => "digitar um texto",
+        Some("key_press") => "apertar uma tecla",
+        _ => return format!("Aprovação necessária: {tool_name}"),
+    };
+    format!("O agente quer {action}")
+}
+
+fn is_own_screen_tool(tool_name: &str) -> bool {
+    tool_name.starts_with("mcp__muse_cowork_screen__")
 }
 
 /// Escolha para aprovar sozinho as ferramentas do nosso Computer Use: so quando o
@@ -2843,11 +2873,12 @@ impl MuseCoworkApp {
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(format!("Aprovação necessária: {}", card.tool_name))
+                        egui::RichText::new(approval_title(&card.tool_name))
                             .strong()
                             .color(warn_amber()),
                     );
-                    if !card.summary.is_empty() {
+                    // Nas ferramentas de tela o resumo so repete o nome tecnico.
+                    if !card.summary.is_empty() && !is_own_screen_tool(&card.tool_name) {
                         ui.label(egui::RichText::new(&card.summary).monospace());
                     }
                     if let Some(err) = &card.error {
@@ -2856,8 +2887,14 @@ impl MuseCoworkApp {
                     ui.horizontal_wrapped(|ui| {
                         for choice in &card.choices {
                             let label = format_approval_choice_label(choice);
+                            // Um unico botao cheio: permitir nesta sessao.
+                            let button = if choice.scope.as_deref() == Some("session") && !is_denial(choice) {
+                                primary_button(&label)
+                            } else {
+                                secondary_button(&label)
+                            };
                             if ui
-                                .add_enabled(!card.busy && !card.deciding, secondary_button(&label))
+                                .add_enabled(!card.busy && !card.deciding, button)
                                 .clicked()
                             {
                                 card.busy = true;
@@ -3413,9 +3450,9 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     visuals.extreme_bg_color = bg_root();
     visuals.faint_bg_color = bg_panel();
     visuals.override_text_color = Some(text_primary());
-    visuals.hyperlink_color = accent_blue();
+    visuals.hyperlink_color = accent_link();
     visuals.selection.bg_fill = press_fill();
-    visuals.selection.stroke = egui::Stroke::new(2.0_f32, accent_blue());
+    visuals.selection.stroke = egui::Stroke::new(2.0_f32, accent_link());
     visuals.widgets.noninteractive.bg_fill = bg_panel();
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border_subtle());
     visuals.widgets.inactive.bg_fill = bg_elevated();
@@ -3423,10 +3460,10 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border_control());
     visuals.widgets.hovered.bg_fill = hover_fill();
     visuals.widgets.hovered.weak_bg_fill = hover_fill();
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent_blue());
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent_link());
     visuals.widgets.active.bg_fill = press_fill();
     visuals.widgets.active.weak_bg_fill = press_fill();
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent_blue());
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent_link());
     visuals.window_corner_radius = egui::CornerRadius::same(8);
     for w in [
         &mut visuals.widgets.inactive,
@@ -3923,7 +3960,16 @@ mod tests {
             decision: Some("allow".to_string()),
             scope: Some("session".to_string()),
         };
-        assert_eq!(format_approval_choice_label(&with_scope), "Permitir [session]");
+        assert_eq!(format_approval_choice_label(&with_scope), "Permitir nesta sessão");
+        let deny = ApprovalChoice {
+            choice_id: "c3".to_string(),
+            label: "Reject".to_string(),
+            decision: None,
+            scope: Some("once".to_string()),
+        };
+        assert_eq!(format_approval_choice_label(&deny), "Negar");
+        assert_eq!(approval_title("mcp__muse_cowork_screen__mouse_click"), "O agente quer clicar com o mouse");
+        assert_eq!(approval_title("shell"), "Aprovação necessária: shell");
 
         let no_scope = ApprovalChoice {
             choice_id: "c2".to_string(),

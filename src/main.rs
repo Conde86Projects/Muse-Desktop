@@ -144,7 +144,8 @@ fn main() {
                 viewport: eframe::egui::ViewportBuilder::default()
                     .with_inner_size([1280.0, 800.0])
                     .with_min_inner_size([900.0, 600.0])
-                    .with_title("Muse Cowork"),
+                    .with_title("Muse Cowork")
+                    .with_icon(app_icon()),
                 ..Default::default()
             };
             let rt_clone = rt.clone();
@@ -167,4 +168,43 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// Icone da janela: quadrado azul arredondado com um "M" branco, desenhado em pixels (sem arquivo de imagem).
+fn app_icon() -> eframe::egui::IconData {
+    const N: usize = 64;
+    let mut rgba = vec![0u8; N * N * 4];
+    let (blue, white) = ([0x25, 0x63, 0xeb, 0xff], [0xff, 0xff, 0xff, 0xff]);
+    let in_round = |x: f32, y: f32| {
+        let (r, c) = (14.0_f32, N as f32 - 14.0);
+        let (dx, dy) = ((r - x).max(x - c).max(0.0), (r - y).max(y - c).max(0.0));
+        dx * dx + dy * dy <= r * r
+    };
+    // Distancia de um ponto a um segmento: tracos do M com 7 px de largura.
+    let near = |x: f32, y: f32, a: (f32, f32), b: (f32, f32)| {
+        let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+        let t = (((x - a.0) * vx + (y - a.1) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+        let (px, py) = (a.0 + t * vx - x, a.1 + t * vy - y);
+        px * px + py * py <= 3.5 * 3.5
+    };
+    let strokes = [
+        ((19.0, 46.0), (19.0, 18.0)),
+        ((19.0, 18.0), (32.0, 34.0)),
+        ((32.0, 34.0), (45.0, 18.0)),
+        ((45.0, 18.0), (45.0, 46.0)),
+    ];
+    for y in 0..N {
+        for x in 0..N {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let px = if !in_round(fx, fy) {
+                [0, 0, 0, 0]
+            } else if strokes.iter().any(|&(a, b)| near(fx, fy, a, b)) {
+                white
+            } else {
+                blue
+            };
+            rgba[(y * N + x) * 4..][..4].copy_from_slice(&px);
+        }
+    }
+    eframe::egui::IconData { rgba, width: N as u32, height: N as u32 }
 }
