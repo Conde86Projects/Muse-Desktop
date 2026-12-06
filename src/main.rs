@@ -72,6 +72,26 @@ fn parse_args() -> Result<CliMode, String> {
     }
 }
 
+/// Declara o processo MCP como DPI-aware por monitor (so Windows, so modo
+/// MCP). Sem isso o processo nasce DPI-unaware e o `GetSystemMetrics` usado
+/// pelo `enigo` devolve o tamanho virtualizado (logico) da tela, enquanto as
+/// capturas do `xcap` sao em pixels fisicos: com DPI > 100% (ex.: 125%) o
+/// `enigo` normalizaria uma coordenada fisica contra um tamanho logico e o
+/// clique erraria pelo fator de escala. A GUI nao precisa disto: o
+/// eframe/winit ja gerencia a DPI dela. Tem que rodar antes de qualquer
+/// janela ser criada neste processo (o servidor MCP nao cria janela nenhuma)
+/// e a falha e ignorada: se o contexto ja estiver definido (ou o SO nao
+/// suportar), o processo fica com o awareness que ja tem.
+#[cfg(windows)]
+fn declare_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 /// Esconde a janela de console do proprio processo, so no Windows e so no
 /// modo GUI. Se nao houver console, `GetConsoleWindow` devolve nulo e o
 /// `ShowWindow` nao faz nada. O console continua anexado, entao `eprintln!`
@@ -88,6 +108,10 @@ fn hide_console_window() {
 fn main() {
     match parse_args() {
         Ok(CliMode::McpScreen(config)) => {
+            // DPI primeiro: sem awareness, cliques em DPI > 100% erram pelo
+            // fator de escala (captura em pixels fisicos, mouse em logicos).
+            #[cfg(windows)]
+            declare_dpi_awareness();
             // O host lanca este processo com stdin/stdout por pipe, e o
             // Windows pode dar a ele uma janela de console propria, que fica
             // aberta junto do app. Esconde so nesse caso: se o stdin for um
@@ -114,8 +138,8 @@ fn main() {
             // Uma janela so: duas dividiriam sessao, config e permissao do Computer Use.
             let _lock = match muse_cowork_rs::ui::app::acquire_instance_lock() {
                 Ok(lock) => lock,
-                Err(()) => {
-                    eprintln!("O Muse Cowork ja esta aberto.");
+                Err(e) => {
+                    eprintln!("{e}");
                     std::process::exit(3);
                 }
             };

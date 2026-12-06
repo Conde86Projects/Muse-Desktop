@@ -56,13 +56,28 @@ pub(crate) fn config_file_path() -> PathBuf {
     app_data_dir().join("config.json")
 }
 
-/// Trava de instancia unica: devolve `Ok(arquivo)` (segure-o ate sair) ou `Err(())` se ja ha outra
-/// janela aberta. Qualquer outro problema com o arquivo nao impede o app de abrir.
-pub fn acquire_instance_lock() -> Result<Option<std::fs::File>, ()> {
+/// Outra janela do Muse Cowork ja esta aberta (trava de instancia unica).
+#[derive(Debug)]
+pub struct AlreadyRunning;
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "O Muse Cowork ja esta aberto.")
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
+/// Trava de instancia unica: devolve `Ok(arquivo)` (segure-o ate sair) ou
+/// `Err(AlreadyRunning)` se ja ha outra janela aberta. Qualquer outro
+/// problema com o arquivo nao impede o app de abrir.
+pub fn acquire_instance_lock() -> Result<Option<std::fs::File>, AlreadyRunning> {
     acquire_instance_lock_at(&app_data_dir())
 }
 
-pub(crate) fn acquire_instance_lock_at(dir: &Path) -> Result<Option<std::fs::File>, ()> {
+pub(crate) fn acquire_instance_lock_at(
+    dir: &Path,
+) -> Result<Option<std::fs::File>, AlreadyRunning> {
     let _ = std::fs::create_dir_all(dir);
     let Ok(file) = std::fs::File::options()
         .create(true)
@@ -74,7 +89,7 @@ pub(crate) fn acquire_instance_lock_at(dir: &Path) -> Result<Option<std::fs::Fil
     };
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Err(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(AlreadyRunning),
         Err(_) => Ok(None),
     }
 }
@@ -86,7 +101,9 @@ pub fn level_state_file_path() -> PathBuf {
 
 /// Apaga arquivos de nivel/atividade de instancias que morreram (mais de 1 h sem batida).
 pub(crate) fn remove_stale_level_files() {
-    let Ok(entries) = std::fs::read_dir(app_data_dir()) else { return };
+    let Ok(entries) = std::fs::read_dir(app_data_dir()) else {
+        return;
+    };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let ours = name.starts_with("computer_use_level_")
@@ -118,7 +135,7 @@ pub(crate) fn spawn_level_heartbeat(
             tokio::time::sleep(Duration::from_millis(250)).await;
             tick = tick.wrapping_add(1);
             let (lf, af) = (level_file.clone(), activity.clone());
-            let beat = tick % 8 == 0; // a cada 2 s
+            let beat = tick.is_multiple_of(8); // a cada 2 s
             let active = tokio::task::spawn_blocking(move || {
                 if beat {
                     if let Ok(f) = std::fs::File::options().write(true).open(&lf) {
@@ -208,8 +225,10 @@ mod tests {
     fn save_config_writes_whole_file_and_leaves_no_temp() {
         let dir = std::env::temp_dir().join(format!("muse-cfg-{}", uuid::Uuid::now_v7()));
         let path = dir.join("config.json");
-        let mut cfg = AppConfig::default();
-        cfg.projects = vec!["C:/a".into()];
+        let cfg = AppConfig {
+            projects: vec!["C:/a".into()],
+            ..Default::default()
+        };
         save_config_to(&path, &cfg).unwrap();
         save_config_to(&path, &cfg).unwrap(); // sobrescrever tambem funciona
         let back: AppConfig =

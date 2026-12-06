@@ -19,11 +19,16 @@ fn git(workspace: &Path) -> Command {
 }
 
 fn run(mut cmd: Command, what: &str) -> Result<(), String> {
-    let out = cmd.output().map_err(|e| format!("falha ao executar {what}: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("falha ao executar {what}: {e}"))?;
     if out.status.success() {
         return Ok(());
     }
-    Err(format!("{what} falhou: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    Err(format!(
+        "{what} falhou: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
 }
 
 fn base_dir(workspace: &Path) -> PathBuf {
@@ -39,7 +44,9 @@ pub fn validate_ref_name(value: &str, label: &str) -> Result<(), String> {
         return Err(format!("{label} nao pode comecar com '-'"));
     }
     if v.chars().any(char::is_whitespace) || v.contains("..") {
-        return Err(format!("{label} contem caracteres invalidos (espaco ou '..')"));
+        return Err(format!(
+            "{label} contem caracteres invalidos (espaco ou '..')"
+        ));
     }
     Ok(())
 }
@@ -58,7 +65,12 @@ pub fn validate_worktree_path(workspace: &Path, name: &str) -> Result<PathBuf, S
 }
 
 /// Cria `<workspace>/.muse/worktrees/<name>` em um branch novo.
-pub fn create(workspace: &Path, name: &str, branch: &str, base_ref: &str) -> Result<PathBuf, String> {
+pub fn create(
+    workspace: &Path,
+    name: &str,
+    branch: &str,
+    base_ref: &str,
+) -> Result<PathBuf, String> {
     validate_ref_name(branch, "branch")?;
     validate_ref_name(base_ref, "baseRef")?;
     let target = validate_worktree_path(workspace, name)?;
@@ -67,7 +79,9 @@ pub fn create(workspace: &Path, name: &str, branch: &str, base_ref: &str) -> Res
             .map_err(|e| format!("falha ao criar diretorio .muse/worktrees: {e}"))?;
     }
     let mut cmd = git(workspace);
-    cmd.args(["worktree", "add", "-b", branch]).arg(&target).arg(base_ref);
+    cmd.args(["worktree", "add", "-b", branch])
+        .arg(&target)
+        .arg(base_ref);
     run(cmd, "git worktree add")?;
     // Best effort: sem isso o `.muse/` aparece no git status e entra num `git add -A`.
     let _ = ignore_muse_dir(workspace);
@@ -89,7 +103,11 @@ fn ignore_muse_dir(workspace: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let sep = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
+    let sep = if current.is_empty() || current.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
     std::fs::write(&path, format!("{current}{sep}.muse/\n")).map_err(|e| e.to_string())
 }
 
@@ -122,7 +140,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for args in [
             &["init", "-q"][..],
-            &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
         ] {
             let mut cmd = git(&dir);
             cmd.args(args);
@@ -166,7 +194,11 @@ mod tests {
         let exclude = std::fs::read_to_string(ws.join(".git/info/exclude")).unwrap();
         assert_eq!(exclude.lines().filter(|l| *l == ".muse/").count(), 1);
         let out = git(&ws).args(["status", "--porcelain"]).output().unwrap();
-        assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(
+            out.stdout.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 

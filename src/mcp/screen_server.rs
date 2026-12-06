@@ -65,7 +65,9 @@ pub enum ScreenError {
 impl std::fmt::Display for ScreenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::PlatformUnsupported(m) => write!(f, "plataforma nao suportada para Computer Use: {m}"),
+            Self::PlatformUnsupported(m) => {
+                write!(f, "plataforma nao suportada para Computer Use: {m}")
+            }
             Self::CaptureFailed(m) => write!(f, "falha na captura de tela: {m}"),
             Self::InputFailed(m) => write!(f, "falha no driver de input: {m}"),
             Self::InvalidInput(m) => write!(f, "parametro invalido: {m}"),
@@ -179,7 +181,8 @@ pub fn parse_key_combo(raw: &str) -> Result<KeyCombo, ScreenError> {
 
     Ok(KeyCombo {
         modifiers,
-        key: main_key.ok_or_else(|| ScreenError::InvalidInput("tecla principal ausente".to_string()))?,
+        key: main_key
+            .ok_or_else(|| ScreenError::InvalidInput("tecla principal ausente".to_string()))?,
     })
 }
 
@@ -294,8 +297,10 @@ pub fn map_click_coordinates(
     } else {
         1.0
     };
-    let rx = ((f64::from(x) * inv_scale).round() as i32).clamp(0, shot.original_width.saturating_sub(1) as i32);
-    let ry = ((f64::from(y) * inv_scale).round() as i32).clamp(0, shot.original_height.saturating_sub(1) as i32);
+    let rx = ((f64::from(x) * inv_scale).round() as i32)
+        .clamp(0, shot.original_width.saturating_sub(1) as i32);
+    let ry = ((f64::from(y) * inv_scale).round() as i32)
+        .clamp(0, shot.original_height.saturating_sub(1) as i32);
     Ok((rx, ry))
 }
 
@@ -347,7 +352,9 @@ impl ScreenCapture for XcapCapture {
                 let windows = xcap::Window::all().map_err(map_xcap_error)?;
                 let active = windows
                     .iter()
-                    .find(|w| w.is_focused() && !w.is_minimized() && w.width() > 0 && w.height() > 0)
+                    .find(|w| {
+                        w.is_focused() && !w.is_minimized() && w.width() > 0 && w.height() > 0
+                    })
                     .ok_or_else(|| {
                         ScreenError::CaptureFailed("nenhuma janela ativa encontrada".to_string())
                     })?;
@@ -673,10 +680,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             return tool_error("Computer Use desligado (nivel Off, ou arquivo de nivel sem batida ha mais de 10 s)");
         }
 
-        let name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params
             .get("arguments")
             .cloned()
@@ -686,9 +690,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             "take_screenshot" => self.call_take_screenshot(&args),
             "mouse_click" | "type_text" | "key_press" => {
                 if level != SafetyLevel::ObserveAndAct {
-                    return tool_error(
-                        "acao de input bloqueada no nivel 'observe' (requer 'act')",
-                    );
+                    return tool_error("acao de input bloqueada no nivel 'observe' (requer 'act')");
                 }
                 match name {
                     "mouse_click" => self.call_mouse_click(&args),
@@ -760,10 +762,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         let Some(y) = args.get("y").and_then(Value::as_i64) else {
             return tool_error("parametro obrigatorio 'y' (inteiro) ausente");
         };
-        let button_str = args
-            .get("button")
-            .and_then(Value::as_str)
-            .unwrap_or("left");
+        let button_str = args.get("button").and_then(Value::as_str).unwrap_or("left");
         let button = match button_str {
             "left" => MouseButton::Left,
             "right" => MouseButton::Right,
@@ -783,11 +782,18 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             Err(e) => return tool_error(&e.to_string()),
         };
 
-        if let Err(e) = self.input.mouse_click(rx.saturating_add(self.origin.0), ry.saturating_add(self.origin.1), button) {
+        if let Err(e) = self.input.mouse_click(
+            rx.saturating_add(self.origin.0),
+            ry.saturating_add(self.origin.1),
+            button,
+        ) {
             return tool_error(&e.to_string());
         }
 
-        self.mark_click(rx.saturating_add(self.origin.0), ry.saturating_add(self.origin.1));
+        self.mark_click(
+            rx.saturating_add(self.origin.0),
+            ry.saturating_add(self.origin.1),
+        );
         json!({
             "content": [{"type": "text", "text": format!("clique {button_str} em ({rx}, {ry})")}],
             "isError": false
@@ -798,16 +804,34 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         let Some(text) = args.get("text").and_then(Value::as_str) else {
             return tool_error("parametro obrigatorio 'text' (string) ausente");
         };
-        if text.chars().count() > MAX_TYPE_TEXT_CHARS {
+        let total = text.chars().count();
+        if total > MAX_TYPE_TEXT_CHARS {
             return tool_error(&format!(
                 "texto excede limite de {MAX_TYPE_TEXT_CHARS} caracteres"
             ));
         }
-        if let Err(e) = self.input.type_text(text) {
-            return tool_error(&e.to_string());
+        // Digita em blocos e reconfere o nivel entre blocos: o nivel so e
+        // conferido no inicio da chamada (run_tool_call), e um texto longo
+        // leva ate ~50 s digitando. Se o usuario revogar "Observar e agir" no
+        // meio, a digitacao para no proximo bloco em vez de continuar ate o
+        // fim — e a resposta diz quantos caracteres ja foram digitados.
+        const CHUNK_CHARS: usize = 50;
+        let chars: Vec<char> = text.chars().collect();
+        let mut typed = 0usize;
+        for chunk in chars.chunks(CHUNK_CHARS) {
+            if self.current_safety_level() != SafetyLevel::ObserveAndAct {
+                return tool_error(&format!(
+                    "digitacao interrompida apos {typed} de {total} caracteres: nivel de Computer Use revogado durante a digitacao"
+                ));
+            }
+            let chunk_text: String = chunk.iter().collect();
+            if let Err(e) = self.input.type_text(&chunk_text) {
+                return tool_error(&e.to_string());
+            }
+            typed += chunk.len();
         }
         json!({
-            "content": [{"type": "text", "text": format!("digitado {} caracteres", text.chars().count())}],
+            "content": [{"type": "text", "text": format!("digitado {total} caracteres")}],
             "isError": false
         })
     }
@@ -1039,6 +1063,37 @@ mod tests {
         }
     }
 
+    /// Driver de teste: na primeira chamada de `type_text`, revoga o nivel
+    /// (escreve "observe" no level-file), simulando o usuario desligando
+    /// "Observar e agir" no meio de uma digitacao longa.
+    struct RevokingInput {
+        typed: Vec<String>,
+        level_file: PathBuf,
+        revoked: bool,
+    }
+
+    impl InputDriver for RevokingInput {
+        fn mouse_click(
+            &mut self,
+            _x: i32,
+            _y: i32,
+            _button: MouseButton,
+        ) -> Result<(), ScreenError> {
+            Ok(())
+        }
+        fn type_text(&mut self, text: &str) -> Result<(), ScreenError> {
+            if !self.revoked {
+                self.revoked = true;
+                let _ = std::fs::write(&self.level_file, "observe");
+            }
+            self.typed.push(text.to_string());
+            Ok(())
+        }
+        fn key_press(&mut self, _combo: &KeyCombo) -> Result<(), ScreenError> {
+            Ok(())
+        }
+    }
+
     fn make_server(
         level: SafetyLevel,
         level_file: Option<PathBuf>,
@@ -1124,7 +1179,10 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(obs_names, vec!["take_screenshot", "mouse_click", "type_text", "key_press"]);
+        assert_eq!(
+            obs_names,
+            vec!["take_screenshot", "mouse_click", "type_text", "key_press"]
+        );
 
         let mut act = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
         let r_act = act
@@ -1288,15 +1346,67 @@ mod tests {
     }
 
     #[test]
+    fn type_text_stops_when_level_is_revoked_mid_typing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "muse_cowork_level_revoke_test_{}.txt",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::write(&tmp, "act").unwrap();
+
+        let mut srv = ScreenMcpServer::new(
+            ScreenServerConfig {
+                initial_level: SafetyLevel::ObserveAndAct,
+                level_file: Some(tmp.clone()),
+            },
+            FakeCapture {
+                width: 800,
+                height: 600,
+                origin: (0, 0),
+            },
+            RevokingInput {
+                typed: Vec::new(),
+                level_file: tmp.clone(),
+                revoked: false,
+            },
+        );
+
+        // 120 caracteres = blocos de 50/50/20. A revogacao acontece durante o
+        // 1o bloco, entao so ele pode ser digitado; o erro diz o progresso.
+        let text = "a".repeat(120);
+        let r = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "type_text", "arguments": {"text": text}}
+            }))
+            .unwrap();
+        assert_eq!(r["result"]["isError"], true);
+        let msg = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains("interrompida apos 50 de 120 caracteres"),
+            "mensagem inesperada: {msg}"
+        );
+        assert_eq!(srv.input.typed.len(), 1);
+        assert_eq!(srv.input.typed[0].chars().count(), 50);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
     fn stale_level_file_means_the_app_died_so_level_is_off() {
         let tmp = std::env::temp_dir().join(format!(
             "muse_cowork_stale_test_{}.txt",
             uuid::Uuid::now_v7()
         ));
         std::fs::write(&tmp, "act").unwrap();
-        assert_eq!(read_level_file_fail_closed(&tmp), SafetyLevel::ObserveAndAct);
+        assert_eq!(
+            read_level_file_fail_closed(&tmp),
+            SafetyLevel::ObserveAndAct
+        );
 
-        let old = std::time::SystemTime::now() - LEVEL_FILE_STALE - std::time::Duration::from_secs(5);
+        let old =
+            std::time::SystemTime::now() - LEVEL_FILE_STALE - std::time::Duration::from_secs(5);
         std::fs::File::options()
             .write(true)
             .open(&tmp)
@@ -1309,9 +1419,17 @@ mod tests {
 
     #[test]
     fn click_stamp_roundtrips_and_rejects_garbage() {
-        assert_eq!(parse_click("2284 672 1796487569935"), Some((2284, 672, 1796487569935)));
-        assert_eq!(parse_click("-5 10 99
-"), Some((-5, 10, 99)));
+        assert_eq!(
+            parse_click("2284 672 1796487569935"),
+            Some((2284, 672, 1796487569935))
+        );
+        assert_eq!(
+            parse_click(
+                "-5 10 99
+"
+            ),
+            Some((-5, 10, 99))
+        );
         assert_eq!(parse_click(""), None);
         assert_eq!(parse_click("1 2"), None);
         assert_eq!(parse_click("a b c"), None);
@@ -1320,7 +1438,8 @@ mod tests {
 
     #[test]
     fn mouse_click_leaves_its_position_for_the_ui() {
-        let tmp = std::env::temp_dir().join(format!("muse_click_test_{}.txt", uuid::Uuid::now_v7()));
+        let tmp =
+            std::env::temp_dir().join(format!("muse_click_test_{}.txt", uuid::Uuid::now_v7()));
         std::fs::write(&tmp, "act").unwrap();
         let mut srv = make_server(SafetyLevel::ObserveAndAct, Some(tmp.clone()), 800, 600);
         let r = srv
@@ -1358,7 +1477,11 @@ mod tests {
     fn click_adds_window_origin_of_last_screenshot() {
         let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
         srv.capture.origin = (500, 200);
-        call(&mut srv, "take_screenshot", json!({"target": "active_window"}));
+        call(
+            &mut srv,
+            "take_screenshot",
+            json!({"target": "active_window"}),
+        );
         let r = call(&mut srv, "mouse_click", json!({"x": 50, "y": 50}));
         assert_eq!(r["result"]["isError"], false);
         assert_eq!(srv.input.clicks[0].0, 550);
@@ -1369,7 +1492,11 @@ mod tests {
     fn click_with_coordinate_beyond_i32_is_rejected_not_wrapped() {
         let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
         // 2^32 + 100 viraria 100 com `as i32` e passaria na validacao.
-        let r = call(&mut srv, "mouse_click", json!({"x": 4294967396_i64, "y": 100}));
+        let r = call(
+            &mut srv,
+            "mouse_click",
+            json!({"x": 4294967396_i64, "y": 100}),
+        );
         assert_eq!(r["result"]["isError"], true);
         assert!(srv.input.clicks.is_empty());
     }
@@ -1378,8 +1505,13 @@ mod tests {
     fn activity_stamp_is_recent_only_inside_the_window() {
         assert!(activity_is_recent("10000", 11_000, 4_000));
         assert!(!activity_is_recent("10000", 14_000, 4_000));
-        assert!(activity_is_recent("20000
-", 11_000, 4_000), "relogio atras conta como recente");
+        assert!(
+            activity_is_recent(
+                "20000
+", 11_000, 4_000
+            ),
+            "relogio atras conta como recente"
+        );
         assert!(!activity_is_recent("", 11_000, 4_000));
         assert!(!activity_is_recent("lixo", 11_000, 4_000));
     }
