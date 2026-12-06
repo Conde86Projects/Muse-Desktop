@@ -3228,7 +3228,8 @@ fn round_action_button(
         };
         ui.painter().circle_filled(c, r, bg);
         let fg = if enabled {
-            bg_root()
+            // Enviar: glifo branco sobre o azul (5,17:1); parar: glifo escuro sobre o vermelho claro.
+            if stop { bg_root() } else { on_accent() }
         } else {
             ui.visuals().weak_text_color()
         };
