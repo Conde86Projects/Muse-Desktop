@@ -1025,6 +1025,7 @@ pub struct MuseCoworkApp {
 impl MuseCoworkApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>) -> Self {
         let config = load_config();
+        install_system_font(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, config.dark_theme);
         let level_file = level_state_file_path();
         remove_stale_level_files();
@@ -3449,6 +3450,32 @@ fn project_name(path: &str) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or(path)
         .to_string()
+}
+
+/// Fontes de sistema em peso regular (400), mais legiveis que a Ubuntu-Light que o egui traz.
+/// Nao vao embutidas no programa (licenca): so se carrega a que existir; sem nenhuma, fica a do egui.
+fn system_font_candidates() -> Vec<std::path::PathBuf> {
+    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
+    vec![
+        std::path::Path::new(&windir).join("Fonts").join("segoeui.ttf"),
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf".into(),
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into(),
+    ]
+}
+
+fn install_system_font(ctx: &egui::Context) {
+    let Some(bytes) = system_font_candidates().iter().find_map(|p| std::fs::read(p).ok()) else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("sistema".to_string(), Arc::new(egui::FontData::from_owned(bytes)));
+    // Na frente da lista: o que a fonte nao tiver (setas, emoji) cai nas fontes do egui.
+    if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        list.insert(0, "sistema".to_string());
+    }
+    ctx.set_fonts(fonts);
 }
 
 fn apply_theme(ctx: &egui::Context, dark: bool) {
