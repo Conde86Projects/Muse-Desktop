@@ -148,11 +148,19 @@ pub(crate) fn spawn_level_heartbeat(
 }
 
 pub(crate) fn load_config() -> AppConfig {
-    let path = config_file_path();
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_config_from(&config_file_path())
+}
+
+/// Arquivo ausente: padrao. Arquivo ilegivel: guarda uma copia em `config.json.bad` antes do padrao,
+/// senao a proxima gravacao apagaria projetos e sessoes ocultas por causa de um erro de digitacao.
+pub(crate) fn load_config_from(path: &Path) -> AppConfig {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return AppConfig::default();
+    };
+    serde_json::from_str(&text).unwrap_or_else(|_| {
+        let _ = std::fs::copy(path, path.with_extension("json.bad"));
+        AppConfig::default()
+    })
 }
 
 /// Grava em arquivo temporario e renomeia: uma queda no meio nao deixa o config cortado.
@@ -189,6 +197,20 @@ mod tests {
         assert!(acquire_instance_lock_at(&dir).is_err());
         drop(first);
         assert!(acquire_instance_lock_at(&dir).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn broken_config_is_kept_as_bad_copy_and_defaults_load() {
+        let dir = std::env::temp_dir().join(format!("muse-bad-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{ \"projects\": [\"C:/a\"], ").unwrap();
+        assert!(load_config_from(&path).projects.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("json.bad")).unwrap(),
+            "{ \"projects\": [\"C:/a\"], "
+        );
+        assert!(load_config_from(&dir.join("nao-existe.json")).projects.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

@@ -1421,16 +1421,6 @@ impl MuseHost {
     }
 
 
-    // Metodos finos opcionais do protocolo MSP
-
-
-
-
-
-
-
-
-
     /// Registra manualmente um approval pendente (util em testes).
     #[cfg(test)]
     pub fn insert_pending_approval_for_test(&self, pending: PendingApproval) {

@@ -979,6 +979,8 @@ pub struct MuseCoworkApp {
     connected_at: Option<Instant>,
     act_confirmed_this_session: bool,
     pending_act_dialog: bool,
+    /// Confirmacao antes de ligar "Sem perguntas" (`allowAll`): um clique errado liberaria tudo.
+    pending_yolo_dialog: bool,
     settings_open: bool,
     pending_kill_dialog: bool,
     /// Liga a conexao automatica; apos uma falha so volta quando o usuario muda algo.
@@ -1055,6 +1057,7 @@ impl MuseCoworkApp {
             connected_at: None,
             act_confirmed_this_session: act_confirmed,
             pending_act_dialog: false,
+            pending_yolo_dialog: false,
             settings_open: false,
             pending_kill_dialog: false,
             auto_connect: true,
@@ -1736,8 +1739,6 @@ impl MuseCoworkApp {
         });
     }
 
-    /// Abre o seletor de arquivos do sistema sem travar a janela; os escolhidos chegam em
-    /// `AttachmentsLoaded` (maximo de 7 anexos).
     /// Abre o seletor de pastas do sistema; a pasta escolhida vira o projeto ativo.
     fn pick_project(&mut self) {
         if self.picking_project {
@@ -1755,6 +1756,8 @@ impl MuseCoworkApp {
         });
     }
 
+    /// Abre o seletor de arquivos do sistema sem travar a janela; os escolhidos chegam em
+    /// `AttachmentsLoaded` (maximo de 7 anexos).
     fn pick_attachments(&mut self) {
         if self.picking_files {
             return;
@@ -1889,6 +1892,28 @@ impl MuseCoworkApp {
         }
     }
 
+    /// Manda o modo de aprovacao atual (`self.approval_mode`) ao host; se falhar, a UI volta para `prev`.
+    fn send_approval_mode(&mut self, prev: String) {
+        let (Some(host), Some(sid)) = (self.host.clone(), self.active_session_id.clone()) else {
+            return;
+        };
+        let mode = self.approval_mode.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = host.set_approval_mode(&sid, &mode).await {
+                let _ = tx.send(AsyncMsg::ApprovalModeFailed {
+                    attempted: mode,
+                    prev_mode: prev,
+                    error: friendly_error("mudar o modo de aprovação", &e),
+                });
+            } else {
+                let _ = tx.send(AsyncMsg::StatusNotice(format!(
+                    "Modo de aprovação alterado para '{}'", approval_label(&mode)
+                )));
+            }
+        });
+    }
+
     fn apply_computer_use_level(&mut self, level: SafetyLevel) {
         self.config.computer_use_level = level;
         self.persist_config();
@@ -1965,25 +1990,11 @@ impl MuseCoworkApp {
                         }
                     });
                 if self.approval_mode != prev_mode {
-                    if let (Some(host), Some(sid)) =
-                        (self.host.clone(), self.active_session_id.clone())
-                    {
-                        let mode = self.approval_mode.clone();
-                        let prev = prev_mode.clone();
-                        let tx = self.tx.clone();
-                        self.rt.spawn(async move {
-                            if let Err(e) = host.set_approval_mode(&sid, &mode).await {
-                                let _ = tx.send(AsyncMsg::ApprovalModeFailed {
-                                    attempted: mode,
-                                    prev_mode: prev,
-                                    error: friendly_error("mudar o modo de aprovação", &e),
-                                });
-                            } else {
-                                let _ = tx.send(AsyncMsg::StatusNotice(format!(
-                                    "Modo de aprovação alterado para '{}'", approval_label(&mode)
-                                )));
-                            }
-                        });
+                    if self.approval_mode == "yolo" {
+                        self.approval_mode = prev_mode;
+                        self.pending_yolo_dialog = true;
+                    } else {
+                        self.send_approval_mode(prev_mode);
                     }
                 }
 
@@ -2041,10 +2052,19 @@ impl MuseCoworkApp {
                 }
                 if let Some(p) = remove {
                     self.config.projects.retain(|x| x != &p);
-                    if self.selected_project.as_deref() == Some(p.as_str()) {
-                        self.selected_project = self.config.projects.first().cloned();
+                    if self.config.last_project.as_deref() == Some(p.as_str()) {
+                        self.config.last_project = None;
                     }
-                    self.persist_config();
+                    if self.selected_project.as_deref() == Some(p.as_str()) {
+                        // Mesmo caminho da escolha normal: religa o host na nova pasta.
+                        self.selected_project = None;
+                        match self.config.projects.first().cloned() {
+                            Some(next) => self.select_project(next),
+                            None => self.persist_config(),
+                        }
+                    } else {
+                        self.persist_config();
+                    }
                 }
                 ui.horizontal(|ui| {
                     ui.add_sized(
@@ -2055,13 +2075,9 @@ impl MuseCoworkApp {
                     );
                     if ui.add(secondary_button("Adicionar")).clicked() {
                         let p = self.new_project_input.trim().to_string();
-                        if !p.is_empty() && !self.config.projects.contains(&p) {
-                            self.config.projects.push(p.clone());
-                            self.config.last_project = Some(p.clone());
-                            self.selected_project = Some(p);
-                            self.auto_connect = true;
+                        if !p.is_empty() {
+                            self.select_project(p);
                             self.new_project_input.clear();
-                            self.persist_config();
                         }
                     }
                 });
@@ -2346,9 +2362,13 @@ impl MuseCoworkApp {
         let sessions = &self.sessions;
         let query = self.session_filter.trim().to_lowercase();
         let mut groups = group_sessions(sessions, &query);
-        let selected_name = self.selected_project.as_deref().map(project_name);
+        let selected = self.selected_project.clone();
+        let is_chosen = |g: &ProjectGroup| match (g.root.as_deref(), selected.as_deref()) {
+            (Some(a), Some(b)) => same_root(a, b),
+            _ => false,
+        };
         // O projeto escolhido vai para o topo (a ordem estavel mantem a recencia entre os outros).
-        groups.sort_by_key(|g| selected_name.as_deref() != Some(g.name.as_str()));
+        groups.sort_by_key(|g| !is_chosen(g));
         let active = self.active_session_id.clone();
         let mut open_session: Option<String> = None;
         let mut switch_project: Option<String> = None;
@@ -2365,9 +2385,8 @@ impl MuseCoworkApp {
             }
             for (i, g) in groups.iter().enumerate() {
                 // Abre o projeto escolhido (ou o primeiro); numa busca tudo abre para mostrar os achados.
-                let open_by_default = selected_name.as_deref() == Some(g.name.as_str())
-                    || (i == 0 && !groups.iter().any(|x| selected_name.as_deref() == Some(x.name.as_str())));
-                let is_selected = selected_name.as_deref() == Some(g.name.as_str());
+                let is_selected = is_chosen(g);
+                let open_by_default = is_selected || (i == 0 && !groups.iter().any(|x| is_chosen(x)));
                 let title = if is_selected {
                     egui::RichText::new(format!("● {}  {}", g.name, g.sessions.len()))
                         .strong()
@@ -2377,7 +2396,7 @@ impl MuseCoworkApp {
                     egui::RichText::new(format!("{}  {}", g.name, g.sessions.len())).strong().small()
                 };
                 let header = egui::CollapsingHeader::new(title)
-                .id_salt(("project_group", g.name.as_str()))
+                .id_salt(("project_group", g.root.as_deref().unwrap_or("")))
                 .default_open(open_by_default)
                 .open(if query.is_empty() { None } else { Some(true) })
                 .show(ui, |ui| {
@@ -3097,6 +3116,27 @@ impl MuseCoworkApp {
         }
     }
 
+    fn render_yolo_confirmation_dialog(&mut self, ctx: &egui::Context) {
+        if !self.pending_yolo_dialog {
+            return;
+        }
+        let decision = confirm_modal(
+            ctx,
+            "yolo_confirmation",
+            "Confirmar \"Sem perguntas\"",
+            "Neste modo o agente executa tudo sem pedir permissão, inclusive comandos no terminal.",
+            "Confirmar e ativar",
+            warn_amber(),
+        );
+        if let Some(confirmed) = decision {
+            self.pending_yolo_dialog = false;
+            if confirmed {
+                let prev = std::mem::replace(&mut self.approval_mode, "yolo".to_string());
+                self.send_approval_mode(prev);
+            }
+        }
+    }
+
     fn render_act_confirmation_dialog(&mut self, ctx: &egui::Context) {
         if !self.pending_act_dialog {
             return;
@@ -3211,7 +3251,7 @@ impl eframe::App for MuseCoworkApp {
 
         // Atalho global Esc -> turn/interrupt
         // Com Configuracoes aberta, Esc a fecha em vez de interromper o turno.
-        if !self.pending_act_dialog && !self.pending_kill_dialog && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.pending_act_dialog && !self.pending_yolo_dialog && !self.pending_kill_dialog && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.settings_open {
                 self.settings_open = false;
             } else if self.skills_open {
@@ -3248,6 +3288,7 @@ impl eframe::App for MuseCoworkApp {
         self.render_sidebar(ctx);
         self.render_center(ctx);
         self.render_act_confirmation_dialog(ctx);
+        self.render_yolo_confirmation_dialog(ctx);
         self.render_kill_confirmation_dialog(ctx);
     }
 }
@@ -3479,12 +3520,37 @@ fn group_sessions<'a>(sessions: &'a [SessionInfo], query: &str) -> Vec<ProjectGr
             .as_deref()
             .map(project_name)
             .unwrap_or_else(|| "Sem projeto".to_string());
-        match groups.iter_mut().find(|g| g.name == name) {
+        // Pela pasta inteira, nao pelo nome: "C:\a\app" e "D:\b\app" sao projetos diferentes.
+        let found = groups.iter_mut().find(|g| match (g.root.as_deref(), s.workspace_root.as_deref()) {
+            (Some(a), Some(b)) => same_root(a, b),
+            (None, None) => true,
+            _ => false,
+        });
+        match found {
             Some(g) => g.sessions.push(s),
             None => groups.push(ProjectGroup { name, root: s.workspace_root.clone(), sessions: vec![s] }),
         }
     }
+    // Nomes iguais de pastas diferentes: acrescenta a pasta de cima para distinguir.
+    let names: Vec<String> = groups.iter().map(|g| g.name.clone()).collect();
+    for g in &mut groups {
+        if names.iter().filter(|n| **n == g.name).count() > 1 {
+            if let Some(parent) = g.root.as_deref().and_then(|r| Path::new(r).parent()).map(|p| project_name(&p.to_string_lossy())) {
+                g.name = format!("{} ({parent})", g.name);
+            }
+        }
+    }
     groups
+}
+
+/// Mesma pasta, ignorando barra/contrabarra, barra final e (no Windows) maiusculas.
+fn same_root(a: &str, b: &str) -> bool {
+    let norm = |p: &str| {
+        let t = p.replace('\\', "/");
+        let t = t.trim_end_matches('/');
+        if cfg!(windows) { t.to_lowercase() } else { t.to_string() }
+    };
+    norm(a) == norm(b)
 }
 
 /// Por quanto tempo depois da ultima ferramenta o agente ainda conta como "usando a tela".
@@ -4286,6 +4352,19 @@ segunda linha", "a".repeat(200));
         // A sem data (e) vem primeiro, entao Beta abre a lista.
         assert_eq!(out, vec![("Beta", vec!["e", "c"]), ("Alfa", vec!["d", "b", "a"])]);
         assert_eq!(groups[1].root.as_deref(), Some(r"C:\p\Alfa"));
+    }
+
+    #[test]
+    fn same_folder_name_in_different_places_stays_two_projects() {
+        let sessions = vec![
+            session("a", "x", r"C:\trabalho\app", Some("2026-12-05T20:00:00Z")),
+            session("b", "y", r"D:\antigo\app", Some("2026-12-05T21:00:00Z")),
+            session("c", "z", "C:/trabalho/app/", Some("2026-12-05T22:00:00Z")),
+        ];
+        let groups = group_sessions(&sessions, "");
+        assert_eq!(groups.len(), 2);
+        assert_ne!(groups[0].name, groups[1].name);
+        assert_eq!(groups.iter().map(|g| g.sessions.len()).sum::<usize>(), 3);
     }
 
     #[test]
