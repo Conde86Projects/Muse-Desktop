@@ -143,22 +143,12 @@ pub(crate) fn spawn_level_heartbeat(
     });
 }
 
-/// "Observar e agir" nunca volta sozinho: exige a confirmacao de novo a cada execucao.
-pub(crate) fn safe_start_level(saved: SafetyLevel) -> SafetyLevel {
-    match saved {
-        SafetyLevel::ObserveAndAct => SafetyLevel::ObserveOnly,
-        other => other,
-    }
-}
-
 pub(crate) fn load_config() -> AppConfig {
     let path = config_file_path();
-    let mut cfg: AppConfig = std::fs::read_to_string(path)
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    cfg.computer_use_level = safe_start_level(cfg.computer_use_level);
-    cfg
+        .unwrap_or_default()
 }
 
 /// Grava em arquivo temporario e renomeia: uma queda no meio nao deixa o config cortado.

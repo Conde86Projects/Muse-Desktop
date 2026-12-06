@@ -196,12 +196,18 @@ pub fn format_approval_choice_label(choice: &ApprovalChoice) -> String {
 
 /// Escolha para aprovar sozinho as ferramentas do nosso Computer Use: so quando o
 /// usuario ja confirmou "Observar e agir" (o nivel continua barrando o que nao for permitido).
-pub fn auto_approve_choice(tool_name: &str, level: SafetyLevel, choices: &[ApprovalChoice]) -> Option<String> {
-    if level != SafetyLevel::ObserveAndAct || !tool_name.contains("muse_cowork_screen") {
+/// Cartao com erro, ou com decisao em voo, fica para o usuario: sem isso um erro repetiria o pedido sem parar.
+fn auto_approve_choice(card: &ApprovalCard, level: SafetyLevel) -> Option<String> {
+    if level != SafetyLevel::ObserveAndAct
+        || card.busy
+        || card.deciding
+        || card.error.is_some()
+        || !card.tool_name.starts_with("mcp__muse_cowork_screen__")
+    {
         return None;
     }
     ["session", "once"].iter().find_map(|scope| {
-        choices
+        card.choices
             .iter()
             .find(|c| c.scope.as_deref() == Some(scope))
             .map(|c| c.choice_id.clone())
@@ -980,6 +986,7 @@ impl MuseCoworkApp {
         apply_theme(&cc.egui_ctx, config.dark_theme);
         let level_file = level_state_file_path();
         remove_stale_level_files();
+        let act_confirmed = config.computer_use_level == SafetyLevel::ObserveAndAct;
         let _ = write_level_file(&level_file, config.computer_use_level);
         let agent_overlay = super::overlay::AgentOverlay::spawn(click_file_path(&level_file));
         let agent_active = Arc::new(AtomicBool::new(false));
@@ -996,7 +1003,7 @@ impl MuseCoworkApp {
             retries: 0,
             retry_at: None,
             connected_at: None,
-            act_confirmed_this_session: false,
+            act_confirmed_this_session: act_confirmed,
             pending_act_dialog: false,
             settings_open: false,
             pending_kill_dialog: false,
@@ -1212,6 +1219,7 @@ impl MuseCoworkApp {
                     for ev in poll.events {
                         self.chat.apply(ev.event);
                     }
+                    self.auto_approve_pending();
                     if poll.truncated {
                         self.status_line =
                             "Aviso: buffer de eventos truncado (>2000 eventos).".to_string();
@@ -1301,6 +1309,7 @@ impl MuseCoworkApp {
                             card.deciding = false;
                             card.error = None;
                         }
+                        self.auto_approve_pending();
                         self.kick_poll();
                     }
                     Err(err) => {
@@ -1353,6 +1362,23 @@ impl MuseCoworkApp {
                     self.status_line = msg;
                 }
             }
+        }
+    }
+
+    /// Aprova na hora (mesmo com a janela escondida ou em outra sessao) as ferramentas de tela.
+    fn auto_approve_pending(&mut self) {
+        let level = self.config.computer_use_level;
+        let Some(host) = self.host.clone() else { return };
+        for card in &mut self.chat.approvals {
+            let Some(cid) = auto_approve_choice(card, level) else { continue };
+            card.busy = true;
+            card.deciding = true;
+            let (host, tx) = (host.clone(), self.tx.clone());
+            let (sid, aid, req) = (card.session_id.clone(), card.approval_id.clone(), card.requirement_id.clone());
+            self.rt.spawn(async move {
+                let result = host.approve(&sid, &aid, &cid, Some(req)).await;
+                let _ = tx.send(AsyncMsg::ApprovalFinished { session_id: sid, approval_id: aid, result });
+            });
         }
     }
 
@@ -2804,26 +2830,12 @@ impl MuseCoworkApp {
     }
     fn render_approval_cards(&mut self, ui: &mut egui::Ui, active_sid: &str) {
         let mut clicked: Option<(String, String, String, Value)> = None;
-        let level = self.config.computer_use_level;
         for card in self
             .chat
             .approvals
             .iter_mut()
             .filter(|c| c.session_id == active_sid)
         {
-            if !card.busy && !card.deciding && clicked.is_none() {
-                if let Some(cid) = auto_approve_choice(&card.tool_name, level, &card.choices) {
-                    card.busy = true;
-                    card.deciding = true;
-                    clicked = Some((
-                        card.session_id.clone(),
-                        card.approval_id.clone(),
-                        cid,
-                        card.requirement_id.clone(),
-                    ));
-                    continue;
-                }
-            }
             egui::Frame::new()
                 .fill(bg_elevated())
                 .stroke(egui::Stroke::new(1.5_f32, warn_amber()))
@@ -3459,7 +3471,6 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
 }
 #[cfg(test)]
 mod tests {
-    use crate::ui::config::safe_start_level;
 
     #[test]
     fn screen_mcp_servers_points_at_this_windows_level_file() {
@@ -3789,13 +3800,33 @@ mod tests {
             decision: None,
             scope: Some(scope.into()),
         };
-        let choices = vec![ch("o", "once"), ch("s", "session"), ch("a", "localPersistent")];
+        let card = |tool: &str, choices: Vec<ApprovalChoice>| ApprovalCard {
+            session_id: "s".into(),
+            approval_id: "a".into(),
+            requirement_id: serde_json::json!(1),
+            tool_name: tool.into(),
+            summary: String::new(),
+            choices,
+            error: None,
+            busy: false,
+            deciding: false,
+        };
+        let all = vec![ch("o", "once"), ch("s", "session"), ch("a", "localPersistent")];
         let tool = "mcp__muse_cowork_screen__mouse_click";
         let act = SafetyLevel::ObserveAndAct;
-        assert_eq!(auto_approve_choice(tool, act, &choices).as_deref(), Some("s"));
-        assert_eq!(auto_approve_choice(tool, act, &choices[..1]).as_deref(), Some("o"));
-        assert!(auto_approve_choice(tool, SafetyLevel::ObserveOnly, &choices).is_none());
-        assert!(auto_approve_choice("shell_exec", act, &choices).is_none());
+        assert_eq!(auto_approve_choice(&card(tool, all.clone()), act).as_deref(), Some("s"));
+        assert_eq!(auto_approve_choice(&card(tool, all[..1].to_vec()), act).as_deref(), Some("o"));
+        assert!(auto_approve_choice(&card(tool, all.clone()), SafetyLevel::ObserveOnly).is_none());
+        assert!(auto_approve_choice(&card("shell_exec", all.clone()), act).is_none());
+        // nome parecido nao basta
+        assert!(auto_approve_choice(&card("mcp__x_muse_cowork_screen__run", all.clone()), act).is_none());
+        // erro ou decisao em voo: fica para o usuario
+        let mut failed = card(tool, all.clone());
+        failed.error = Some("stale".into());
+        assert!(auto_approve_choice(&failed, act).is_none());
+        let mut inflight = card(tool, all);
+        inflight.deciding = true;
+        assert!(auto_approve_choice(&inflight, act).is_none());
     }
 
     #[test]
@@ -3849,13 +3880,6 @@ mod tests {
         t.stopping_sessions.insert("s2".into());
         t.start_failed("s2", id);
         assert!(!t.is_running("s2") && t.stopping_sessions.is_empty());
-    }
-
-    #[test]
-    fn saved_act_level_does_not_survive_restart() {
-        assert_eq!(safe_start_level(SafetyLevel::ObserveAndAct), SafetyLevel::ObserveOnly);
-        assert_eq!(safe_start_level(SafetyLevel::Off), SafetyLevel::Off);
-        assert_eq!(safe_start_level(SafetyLevel::ObserveOnly), SafetyLevel::ObserveOnly);
     }
 
     #[test]

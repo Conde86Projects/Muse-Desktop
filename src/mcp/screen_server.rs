@@ -437,7 +437,7 @@ impl InputDriver for EnigoInputDriver {
         // atraso curto, para o usuario ver o texto aparecendo. Texto longo vai
         // sem pausa: com pausa ele travaria o loop stdio por segundos e o
         // servidor ficaria surdo (sem screenshot, sem ping) no meio da tarefa.
-        let delay_ms = if text.chars().count() > 300 { 0 } else { 30 };
+        let delay_ms = if text.chars().count() > 100 { 0 } else { 30 };
         for ch in text.chars() {
             enigo
                 .text(&ch.to_string())
@@ -491,7 +491,8 @@ impl InputDriver for EnigoInputDriver {
             KeyToken::Function(9) => Key::F9,
             KeyToken::Function(10) => Key::F10,
             KeyToken::Function(11) => Key::F11,
-            KeyToken::Function(_) => Key::F12,
+            KeyToken::Function(12) => Key::F12,
+            KeyToken::Function(_) => unreachable!("o parser so aceita F1 a F12"),
             KeyToken::Char(c) => Key::Unicode(c),
         };
 
