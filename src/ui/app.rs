@@ -890,6 +890,8 @@ fn load_attachment(path: &Path) -> Result<Attachment, String> {
 /// Mensagens retornadas das tarefas tokio assincronas para a thread da UI.
 enum AsyncMsg {
     AttachmentsLoaded(Vec<Result<Attachment, String>>),
+    /// Pasta escolhida em "Abrir projeto" (`None` = o usuario cancelou).
+    ProjectPicked(Option<String>),
     ModelsLoaded {
         session_id: String,
         result: Result<Vec<ModelChoice>, String>,
@@ -997,6 +999,7 @@ pub struct MuseCoworkApp {
     skills_error: Option<String>,
     skills_filter: String,
     picking_files: bool,
+    picking_project: bool,
 
     selected_project: Option<String>,
     new_project_input: String,
@@ -1071,6 +1074,7 @@ impl MuseCoworkApp {
             skills_error: None,
             skills_filter: String::new(),
             picking_files: false,
+            picking_project: false,
             selected_project,
             new_project_input: String::new(),
             isolate_worktree: false,
@@ -1096,6 +1100,12 @@ impl MuseCoworkApp {
     fn drain_async_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                AsyncMsg::ProjectPicked(path) => {
+                    self.picking_project = false;
+                    if let Some(path) = path {
+                        self.select_project(path);
+                    }
+                }
                 AsyncMsg::AttachmentsLoaded(items) => {
                     self.picking_files = false;
                     for item in items {
@@ -1728,6 +1738,23 @@ impl MuseCoworkApp {
 
     /// Abre o seletor de arquivos do sistema sem travar a janela; os escolhidos chegam em
     /// `AttachmentsLoaded` (maximo de 7 anexos).
+    /// Abre o seletor de pastas do sistema; a pasta escolhida vira o projeto ativo.
+    fn pick_project(&mut self) {
+        if self.picking_project {
+            return;
+        }
+        self.picking_project = true;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("Escolha a pasta do projeto")
+                .pick_folder()
+                .await
+                .map(|h| h.path().to_string_lossy().into_owned());
+            let _ = tx.send(AsyncMsg::ProjectPicked(picked));
+        });
+    }
+
     fn pick_attachments(&mut self) {
         if self.picking_files {
             return;
@@ -2192,6 +2219,16 @@ impl MuseCoworkApp {
                     {
                         self.skills_open = true;
                     }
+                    if ui
+                        .add_enabled(
+                            !self.picking_project,
+                            secondary_button("Abrir projeto…")
+                                .min_size(egui::vec2(ui.available_width(), 36.0)),
+                        )
+                        .clicked()
+                    {
+                        self.pick_project();
+                    }
                     ui.add_space(4.0);
                     ui.separator();
 
@@ -2309,6 +2346,7 @@ impl MuseCoworkApp {
         let selected_name = self.selected_project.as_deref().map(project_name);
         let active = self.active_session_id.clone();
         let mut open_session: Option<String> = None;
+        let mut switch_project: Option<String> = None;
         let mut menu_action: Option<(SessionMenuAction, String)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if sessions.is_empty() {
@@ -2324,7 +2362,7 @@ impl MuseCoworkApp {
                 // Abre o projeto escolhido (ou o primeiro); numa busca tudo abre para mostrar os achados.
                 let open_by_default = selected_name.as_deref() == Some(g.name.as_str())
                     || (i == 0 && !groups.iter().any(|x| selected_name.as_deref() == Some(x.name.as_str())));
-                egui::CollapsingHeader::new(
+                let header = egui::CollapsingHeader::new(
                     egui::RichText::new(format!("{}  {}", g.name, g.sessions.len())).strong().small(),
                 )
                 .id_salt(("project_group", g.name.as_str()))
@@ -2363,8 +2401,15 @@ impl MuseCoworkApp {
                         }
                     }
                 });
+                // Clicar no projeto o escolhe: o seletor e a "Nova sessão" passam a valer para ele.
+                if header.header_response.clicked() {
+                    switch_project = g.root.clone();
+                }
             }
         });
+        if let Some(root) = switch_project {
+            self.select_project(root);
+        }
         if let Some(id) = open_session {
             // Guarda so a sessao nova, a anterior e as que rodam; o resto recarrega ao voltar.
             let previous = self.active_session_id.clone();
@@ -2384,6 +2429,24 @@ impl MuseCoworkApp {
                 }
             }
         }
+    }
+
+    /// Escolhe o projeto (cadastrando-o se ainda nao estiver na lista), lembra a escolha e reconecta o host nele.
+    fn select_project(&mut self, root: String) {
+        if self.selected_project.as_deref() == Some(root.as_str()) {
+            return;
+        }
+        if !Self::workspace_usable(Some(&root)) {
+            self.banner_error = Some(format!("A pasta do projeto não existe mais: {root}"));
+            return;
+        }
+        if !self.config.projects.contains(&root) {
+            self.config.projects.push(root.clone());
+        }
+        self.config.last_project = Some(root.clone());
+        self.selected_project = Some(root);
+        self.auto_connect = true;
+        self.persist_config();
     }
 
     /// Duplica a sessao no host (`session/fork`) e abre a copia. A copia herda
@@ -3369,6 +3432,8 @@ fn status_dot(ui: &mut egui::Ui, on: bool) {
 /// Sessoes de um projeto, da mais recente para a mais antiga.
 struct ProjectGroup<'a> {
     name: String,
+    /// Pasta completa do projeto (a das sessoes do grupo); `None` em "Sem projeto".
+    root: Option<String>,
     sessions: Vec<&'a SessionInfo>,
 }
 
@@ -3394,7 +3459,7 @@ fn group_sessions<'a>(sessions: &'a [SessionInfo], query: &str) -> Vec<ProjectGr
             .unwrap_or_else(|| "Sem projeto".to_string());
         match groups.iter_mut().find(|g| g.name == name) {
             Some(g) => g.sessions.push(s),
-            None => groups.push(ProjectGroup { name, sessions: vec![s] }),
+            None => groups.push(ProjectGroup { name, root: s.workspace_root.clone(), sessions: vec![s] }),
         }
     }
     groups
@@ -4196,6 +4261,7 @@ segunda linha", "a".repeat(200));
             .collect();
         // A sem data (e) vem primeiro, entao Beta abre a lista.
         assert_eq!(out, vec![("Beta", vec!["e", "c"]), ("Alfa", vec!["d", "b", "a"])]);
+        assert_eq!(groups[1].root.as_deref(), Some(r"C:\p\Alfa"));
     }
 
     #[test]
