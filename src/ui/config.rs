@@ -27,6 +27,9 @@ pub struct AppConfig {
     /// invalidar o `config.json` de quem ja usa o app.
     #[serde(default)]
     pub hidden_sessions: Vec<String>,
+    /// Ultimo projeto escolhido na barra lateral: volta selecionado ao reabrir o app.
+    #[serde(default)]
+    pub last_project: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -37,6 +40,7 @@ impl Default for AppConfig {
             computer_use_level: SafetyLevel::ObserveOnly,
             dark_theme: false,
             hidden_sessions: Vec::new(),
+            last_project: None,
         }
     }
 }

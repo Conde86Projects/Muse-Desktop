@@ -1034,7 +1034,11 @@ impl MuseCoworkApp {
         let agent_overlay = super::overlay::AgentOverlay::spawn(click_file_path(&level_file));
         let agent_active = Arc::new(AtomicBool::new(false));
         spawn_level_heartbeat(&rt, cc.egui_ctx.clone(), level_file.clone(), agent_active.clone());
-        let selected_project = config.projects.first().cloned();
+        let selected_project = config
+            .last_project
+            .clone()
+            .filter(|p| config.projects.contains(p))
+            .or_else(|| config.projects.first().cloned());
         let (tx, rx) = mpsc::unbounded_channel();
 
         Self {
@@ -2026,6 +2030,7 @@ impl MuseCoworkApp {
                         let p = self.new_project_input.trim().to_string();
                         if !p.is_empty() && !self.config.projects.contains(&p) {
                             self.config.projects.push(p.clone());
+                            self.config.last_project = Some(p.clone());
                             self.selected_project = Some(p);
                             self.auto_connect = true;
                             self.new_project_input.clear();
@@ -2101,14 +2106,15 @@ impl MuseCoworkApp {
                 } else if self.skills.is_empty() {
                     ui.label("Carregando…");
                 } else {
-                    ui.horizontal(|ui| {
-                        ui.label("Buscar:");
-                        ui.add_sized(
-                            egui::vec2(ui.available_width(), 36.0),
-                            egui::TextEdit::singleline(&mut self.skills_filter)
-                                .hint_text("nome ou assunto…"),
-                        );
-                    });
+                    // Igual ao "Buscar nas sessões": 36 px e margem vertical simétrica para centrar o texto.
+                    ui.add_sized(
+                        egui::vec2(ui.available_width(), 36.0),
+                        egui::TextEdit::singleline(&mut self.skills_filter)
+                            .hint_text("Buscar por nome ou assunto")
+                            .font(egui::TextStyle::Body)
+                            .margin(egui::Margin::symmetric(12, 9)),
+                    );
+                    ui.add_space(4.0);
                     let q = self.skills_filter.trim().to_lowercase();
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for s in &self.skills {
@@ -2228,6 +2234,8 @@ impl MuseCoworkApp {
                 .as_deref()
                 .map(project_name)
                 .unwrap_or_else(|| "Escolher projeto".to_string());
+            let mut remember_project = false;
+            ui.label(egui::RichText::new("Projeto").small().color(text_muted()));
             egui::ComboBox::from_id_salt("project_combo")
                 .selected_text(selected_text)
                 .width(width - 8.0)
@@ -2235,11 +2243,16 @@ impl MuseCoworkApp {
                     for proj in self.config.projects.clone() {
                         let sel = self.selected_project.as_deref() == Some(proj.as_str());
                         if ui.selectable_label(sel, project_name(&proj)).clicked() {
+                            self.config.last_project = Some(proj.clone());
                             self.selected_project = Some(proj);
                             self.auto_connect = true;
+                            remember_project = true;
                         }
                     }
                 });
+            if remember_project {
+                self.persist_config();
+            }
             ui.add_space(8.0);
 
             let same_workspace = self.selected_project.is_some()
@@ -2292,7 +2305,8 @@ impl MuseCoworkApp {
         }
         let sessions = &self.sessions;
         let query = self.session_filter.trim().to_lowercase();
-        let groups = group_sessions(sessions, &query, chrono::Local::now().fixed_offset());
+        let groups = group_sessions(sessions, &query);
+        let selected_name = self.selected_project.as_deref().map(project_name);
         let active = self.active_session_id.clone();
         let mut open_session: Option<String> = None;
         let mut menu_action: Option<(SessionMenuAction, String)> = None;
@@ -2306,22 +2320,19 @@ impl MuseCoworkApp {
             } else if groups.is_empty() {
                 ui.label(egui::RichText::new("Nada encontrado.").small().color(text_muted()));
             }
-            for g in &groups {
-                let total: usize = g.projects.iter().map(|(_, l)| l.len()).sum();
-                // Hoje aberto, os outros recolhidos; numa busca tudo abre para mostrar os achados.
+            for (i, g) in groups.iter().enumerate() {
+                // Abre o projeto escolhido (ou o primeiro); numa busca tudo abre para mostrar os achados.
+                let open_by_default = selected_name.as_deref() == Some(g.name.as_str())
+                    || (i == 0 && !groups.iter().any(|x| selected_name.as_deref() == Some(x.name.as_str())));
                 egui::CollapsingHeader::new(
-                    egui::RichText::new(format!("{}  {total}", g.bucket.label())).strong().small(),
+                    egui::RichText::new(format!("{}  {}", g.name, g.sessions.len())).strong().small(),
                 )
-                .id_salt(("day_group", g.bucket.label()))
-                .default_open(g.bucket == DayBucket::Today)
+                .id_salt(("project_group", g.name.as_str()))
+                .default_open(open_by_default)
                 .open(if query.is_empty() { None } else { Some(true) })
                 .show(ui, |ui| {
-                    let several = g.projects.len() > 1;
-                    for (project, list) in &g.projects {
-                        if several {
-                            ui.label(egui::RichText::new(project).small().color(text_muted()));
-                        }
-                        for s in list {
+                    {
+                        for s in &g.sessions {
                             let is_active = active.as_deref() == Some(s.session_id.as_str());
                             let label = session_row_label(&s.title, s.running);
                             let resp = ui.add_sized(
@@ -3355,54 +3366,15 @@ fn status_dot(ui: &mut egui::Ui, on: bool) {
     ui.painter().circle_filled(rect.center(), 4.0, color);
 }
 
-/// Ultimo componente do caminho, para nao mostrar a pasta inteira na barra lateral.
-/// Faixa de dia de uma sessao na barra lateral, no fuso local do usuario.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DayBucket {
-    Today,
-    Yesterday,
-    Earlier,
+/// Sessoes de um projeto, da mais recente para a mais antiga.
+struct ProjectGroup<'a> {
+    name: String,
+    sessions: Vec<&'a SessionInfo>,
 }
 
-impl DayBucket {
-    const ALL: [DayBucket; 3] = [DayBucket::Today, DayBucket::Yesterday, DayBucket::Earlier];
-
-    fn label(self) -> &'static str {
-        match self {
-            DayBucket::Today => "Hoje",
-            DayBucket::Yesterday => "Ontem",
-            DayBucket::Earlier => "Anteriores",
-        }
-    }
-}
-
-/// `updated_at` e RFC 3339 em UTC; o dia vale no fuso de `now` (as 21h no Brasil o UTC ja e
-/// o dia seguinte). Sem data (sessao recem-criada) conta como hoje.
-fn day_bucket(updated_at: Option<&str>, now: chrono::DateTime<chrono::FixedOffset>) -> DayBucket {
-    let Some(ts) = updated_at.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else {
-        return DayBucket::Today;
-    };
-    let day = ts.with_timezone(now.offset()).date_naive();
-    match (now.date_naive() - day).num_days() {
-        d if d <= 0 => DayBucket::Today,
-        1 => DayBucket::Yesterday,
-        _ => DayBucket::Earlier,
-    }
-}
-
-/// Sessoes de um dia, repartidas por projeto na ordem em que aparecem.
-struct DayGroup<'a> {
-    bucket: DayBucket,
-    projects: Vec<(String, Vec<&'a SessionInfo>)>,
-}
-
-/// Filtra por titulo, ordena da mais recente para a mais antiga e agrupa por dia e projeto.
-/// So devolve os dias que tem sessoes.
-fn group_sessions<'a>(
-    sessions: &'a [SessionInfo],
-    query: &str,
-    now: chrono::DateTime<chrono::FixedOffset>,
-) -> Vec<DayGroup<'a>> {
+/// Filtra por titulo, ordena da mais recente para a mais antiga e agrupa por projeto
+/// (o projeto com a sessao mais recente vem primeiro).
+fn group_sessions<'a>(sessions: &'a [SessionInfo], query: &str) -> Vec<ProjectGroup<'a>> {
     let query = query.trim().to_lowercase();
     let mut shown: Vec<&SessionInfo> = sessions
         .iter()
@@ -3413,24 +3385,19 @@ fn group_sessions<'a>(
         let key = |s: &SessionInfo| s.updated_at.clone().unwrap_or_else(|| "9".to_string());
         key(b).cmp(&key(a))
     });
-    DayBucket::ALL
-        .into_iter()
-        .filter_map(|bucket| {
-            let mut projects: Vec<(String, Vec<&SessionInfo>)> = Vec::new();
-            for s in shown.iter().filter(|s| day_bucket(s.updated_at.as_deref(), now) == bucket) {
-                let name = s
-                    .workspace_root
-                    .as_deref()
-                    .map(project_name)
-                    .unwrap_or_else(|| "Sem projeto".to_string());
-                match projects.iter_mut().find(|(n, _)| *n == name) {
-                    Some((_, list)) => list.push(s),
-                    None => projects.push((name, vec![s])),
-                }
-            }
-            (!projects.is_empty()).then_some(DayGroup { bucket, projects })
-        })
-        .collect()
+    let mut groups: Vec<ProjectGroup> = Vec::new();
+    for s in shown {
+        let name = s
+            .workspace_root
+            .as_deref()
+            .map(project_name)
+            .unwrap_or_else(|| "Sem projeto".to_string());
+        match groups.iter_mut().find(|g| g.name == name) {
+            Some(g) => g.sessions.push(s),
+            None => groups.push(ProjectGroup { name, sessions: vec![s] }),
+        }
+    }
+    groups
 }
 
 /// Por quanto tempo depois da ultima ferramenta o agente ainda conta como "usando a tela".
@@ -4213,44 +4180,22 @@ segunda linha", "a".repeat(200));
         }
     }
 
-    fn brasilia_now() -> chrono::DateTime<chrono::FixedOffset> {
-        // 5 dez 2026, 23:00 em UTC-3 (= 6 dez 02:00 UTC).
-        chrono::DateTime::parse_from_rfc3339("2026-12-05T23:00:00-03:00").unwrap()
-    }
-
     #[test]
-    fn day_buckets_follow_the_local_calendar_day_not_utc() {
-        let now = brasilia_now();
-        // 02:30 UTC de 6/12 ainda e 5/12 em Brasilia: hoje.
-        assert_eq!(day_bucket(Some("2026-12-06T02:30:00Z"), now), DayBucket::Today);
-        // 02:00 UTC de 5/12 e 23:00 de 4/12 em Brasilia: ontem.
-        assert_eq!(day_bucket(Some("2026-12-05T02:00:00Z"), now), DayBucket::Yesterday);
-        assert_eq!(day_bucket(Some("2026-12-01T12:00:00Z"), now), DayBucket::Earlier);
-        // Sem data, ou data ilegivel: sessao recem-criada, conta como hoje.
-        assert_eq!(day_bucket(None, now), DayBucket::Today);
-        assert_eq!(day_bucket(Some("lixo"), now), DayBucket::Today);
-    }
-
-    #[test]
-    fn sessions_group_by_day_then_project_newest_first_and_skip_empty_days() {
+    fn sessions_group_by_project_newest_first() {
         let sessions = vec![
             session("a", "antiga", "C:\\p\\Alfa", Some("2026-11-20T10:00:00Z")),
-            session("b", "hoje alfa", "C:\\p\\Alfa", Some("2026-12-05T20:00:00Z")),
-            session("c", "hoje beta", "C:\\p\\Beta", Some("2026-12-05T21:00:00Z")),
-            session("d", "hoje alfa 2", "C:\\p\\Alfa", Some("2026-12-05T22:00:00Z")),
+            session("b", "alfa", "C:\\p\\Alfa", Some("2026-12-05T20:00:00Z")),
+            session("c", "beta", "C:\\p\\Beta", Some("2026-12-05T21:00:00Z")),
+            session("d", "alfa 2", "C:\\p\\Alfa", Some("2026-12-05T22:00:00Z")),
             session("e", "nova", "C:\\p\\Beta", None),
         ];
-        let groups = group_sessions(&sessions, "", brasilia_now());
-        assert_eq!(groups.len(), 2, "ontem nao tem sessoes e some");
-        assert_eq!(groups[0].bucket, DayBucket::Today);
-        // A sem data (e) vem primeiro; depois a mais recente.
-        let today: Vec<(&str, Vec<&str>)> = groups[0]
-            .projects
+        let groups = group_sessions(&sessions, "");
+        let out: Vec<(&str, Vec<&str>)> = groups
             .iter()
-            .map(|(n, l)| (n.as_str(), l.iter().map(|s| s.session_id.as_str()).collect()))
+            .map(|g| (g.name.as_str(), g.sessions.iter().map(|s| s.session_id.as_str()).collect()))
             .collect();
-        assert_eq!(today, vec![("Beta", vec!["e", "c"]), ("Alfa", vec!["d", "b"])]);
-        assert_eq!(groups[1].bucket, DayBucket::Earlier);
+        // A sem data (e) vem primeiro, entao Beta abre a lista.
+        assert_eq!(out, vec![("Beta", vec!["e", "c"]), ("Alfa", vec!["d", "b", "a"])]);
     }
 
     #[test]
@@ -4259,9 +4204,9 @@ segunda linha", "a".repeat(200));
             session("a", "Corrigir Login", "C:\\p\\Alfa", Some("2026-12-05T20:00:00Z")),
             session("b", "outra coisa", "C:\\p\\Alfa", Some("2026-12-05T20:00:00Z")),
         ];
-        let groups = group_sessions(&sessions, "  login ", brasilia_now());
+        let groups = group_sessions(&sessions, "  login ");
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].projects[0].1.len(), 1);
-        assert!(group_sessions(&sessions, "zzz", brasilia_now()).is_empty());
+        assert_eq!(groups[0].sessions.len(), 1);
+        assert!(group_sessions(&sessions, "zzz").is_empty());
     }
 }
