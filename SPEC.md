@@ -27,7 +27,7 @@ src/mcp/screen_server.rs      -> servidor MCP de tela/mouse/teclado (`off`/`obse
 src/ui/app.rs                -> UI eframe/egui, sessoes, anexos, aprovacoes
 tests/mcp_stdio.rs           -> MCP via stdio com dados simulados
 tests/real_host.rs           -> contra `muse` real (ignorado por padrao, sem gastar cota)
-docs/TESTE-REAL.md           -> roteiro manual de 16 passos na UI
+docs/TESTE-REAL.md           -> roteiro manual de 18 passos na UI
 ```
 
 ## Code Style
@@ -40,11 +40,20 @@ pub async fn set_approval_mode(&self, session_id: &str, ui_mode: &str) -> Result
 ```
 Mapeamento UI -> host: `ask` -> `promptUnmatched`, `workspace` -> `onRequest`, `yolo` -> `allowAll`.
 
+## Tema e Computer Use (comportamento atual)
+
+- Tema central unico em `src/ui/app.rs` (`apply_theme`): fundos monocromaticos claro/escuro; destaque de acao e o azul do Muse `#3B82F6`, o mesmo nos dois temas e sempre com letra branca (`accent_blue()` / `on_accent()`). Variantes de botao `primary_button()` (azul, letra branca), `secondary_button()` (fundo do tema) e `ghost_button()` (sem moldura, azul, so acende no hover); altura 36, raio 8, `button_padding` (16, 11); textos 20/14/14/12/13 (titulo/corpo/botao/pequeno/monospace); raio de janela 8; `indent` 16. Links, selecao e hover/active usam o azul. O confirmar do modal mantem preenchimento proprio: vermelho de perigo ("Encerrar host") ou ambar de aviso ("Observar e agir").
+- Campos "Buscar nas sessões", "Programa muse" e "Caminho da pasta": 36 px de altura com margem vertical simetrica de 9 px (o `TextEdit` de linha unica do egui alinha o texto no topo sem ela). Linha de projeto mostra so o nome da pasta, com o caminho completo no hover.
+- Computer Use humano (`src/mcp/screen_server.rs`): `mouse_click` desliza em 12 passos com ease-out (~300 ms), cai exato no alvo, espera 80 ms e clica; `type_text` digita letra por letra (30 ms/tecla, 5 ms/tecla acima de 300 caracteres, maximo 10.000 caracteres); a descricao de `mouse_click` pede para preferir o mouse ao teclado. O ponteiro azul do clique fica 3 s na tela (`TOTAL_S`, `src/ui/overlay.rs`, so Windows), com glide de 0,30 s e anel de 0,9 s; a borda azul fica acesa ate 4 s apos a ultima acao (`AGENT_ACTIVE_WINDOW_MS`).
+- Coordenadas: `take_screenshot` devolve JPEG de ate 1280 px de largura (qualidade 80) e o texto `"WxH original=WxH scale=S"` com as dimensoes originais; `mouse_click` recebe coordenadas no espaco da ultima screenshot e remapeia para pixels reais, com erro maximo de 1 px real em 1920x1080 e 2560x1440. Sem screenshot anterior, as coordenadas passam como pixels reais. Captura e clique cobrem so o monitor primario.
+- Niveis e fail-closed: `off`/`observe`/`act`; `--level-file` vence `--level` e e relido a cada `tools/call` (a troca vale para a proxima chamada; uma chamada em andamento nao e interrompida). Arquivo ilegivel, invalido ou sem batida ha mais de 10 s = `Off`; o app bate no arquivo a cada 2 s. "Observar e agir" nunca volta sozinho ao abrir o app (`safe_start_level` rebaixa para "Observar") e exige confirmacao em dialogo na primeira vez da sessao.
+- Console no Windows (`src/main.rs`): binario console-subsystem de proposito (stdin/stdout do `--mcp-screen`); a GUI esconde a janela preta sempre, e o `--mcp-screen` so quando o stdin vem por pipe. Rodando o MCP a mao no terminal, o console nao e escondido. A janela pode piscar um instante antes do hide.
+
 ## Testing Strategy
 - Unitarios em `src/` com cliente falso (`make_test_client`, `build_connected_test_host`, `next_frame`): handshake, `session/start` com fallback de `approval_mode_ceiling`, `setApprovalMode` envia `mode`, anti-replay de aprovacoes, limites de anexo/saida, `EventBuffer` + `SerializedPoller`.
 - Integracao `tests/mcp_stdio.rs`: `initialize`, `tools/list`, bloqueio de input em `observe`.
 - Real ignorado `tests/real_host.rs`: handshake, `session/list`, `session/start`, `model/list`, `session/setApprovalMode`; nao envia turno para nao gastar cota.
-- Manual `docs/TESTE-REAL.md`: 16 passos (conectar, criar sessao, trocar modelo, texto, imagem pequena/grande, documento, aprovacao, Esc, modo de aprovacao, `observe`/`act`, tema, encerrar host, banner com host parado).
+- Manual `docs/TESTE-REAL.md`: 18 passos (conectar, criar sessao, trocar modelo, texto, imagem pequena/grande, documento, aprovacao, Esc, modo de aprovacao, `observe`/`act` com comportamento humano, tema, encerrar host, banner com host parado, console escondido no Windows, "Observar e agir" nao volta sozinho apos reiniciar).
 
 ## Boundaries
 - Always: rodar `cargo test` antes de commit; validar entradas (`require_non_empty`, limites de 5 MB / 7 imagens / 64 KiB por bloco); fail-closed no `--level-file` (arquivo ilegivel = `Off`); nunca apagar worktree com alteracoes nao salvas.
@@ -52,10 +61,16 @@ Mapeamento UI -> host: `ask` -> `promptUnmatched`, `workspace` -> `onRequest`, `
 - Never: commitar segredos ou `config.json` com caminhos locais; apagar pasta/branch de sessao com trabalho nao salvo; remover ou pular teste que falha sem aprovacao.
 
 ## Success Criteria
-- [ ] `cargo test` passa (55 testes lib + `mcp_stdio`), `real_host` passa com `muse` real no PATH.
-- [ ] Os 16 passos de `docs/TESTE-REAL.md` passam no Windows; captura/input degradam sem panico no Wayland sem display.
+- [ ] `cargo test` passa (testes da lib + `mcp_stdio`), `real_host` passa com `muse` real no PATH.
+- [ ] Os 18 passos de `docs/TESTE-REAL.md` passam no Windows; captura/input degradam sem panico no Wayland sem display.
 - [ ] Trocar modo em Configuracoes atualiza a sessao ativa via `session/setApprovalMode` e vale para novas sessoes; se o host recusar, a seleção volta ao modo anterior com mensagem clara.
 - [ ] `cargo clippy --all-targets -- -D warnings` sem avisos.
 
 ## Open Questions
 - Nenhuma no momento. `approval_mode_ceiling` em `session/setApprovalMode`: a troca mostra "o host não permite esse modo" e a seleção volta ao modo anterior (`reverted_approval_mode`); `session/start` mantem o retry silencioso sem `approvalMode`. Falta observar contra host real com teto.
+
+## Limitacoes conhecidas (computer-use; ver no Windows antes de fechar)
+- Precisao com escala de DPI > 100% no Windows nao foi verificada: a captura (`xcap`) e o `enigo` (que normaliza o `move_mouse` absoluto por `GetSystemMetrics(SM_CXSCREEN/SM_CYSCREEN)` do monitor primario) podem discordar sobre pixels fisicos vs. logicos, e o repo nunca chama `enigo::set_dpi_awareness`. Testar com escala 125%/150% antes de confiar no clique.
+- O clique cobre so o monitor primario (`xcap` captura o primario; `enigo` absoluto nao usa `MOUSEEVENTF_VIRTUALDESK`).
+- O hide do console no Windows esconde a janela do console associado ao processo: na GUI ele e incondicional, entao abrir o app a partir de um terminal (`cargo run`) esconde a janela desse terminal; no `--mcp-screen` por pipe, se o host lancar o filho com o console herdado, o console escondido pode ser o do host. Sob Windows Terminal/ConPTY, `GetConsoleWindow` devolve uma janela falsa e o hide pode nao ter efeito.
+- Uma chamada em andamento nao e interrompida se o nivel mudar no meio dela (o nivel so e conferido antes de executar a ferramenta); um `type_text` longo continua ate o fim mesmo depois de revogado.

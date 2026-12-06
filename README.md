@@ -21,7 +21,7 @@ Para executar o servidor MCP de Computer Use diretamente por stdio:
 cargo run -- --mcp-screen --level observe
 ```
 
-> **Nota Windows (`windows_subsystem`)**: usamos `#![windows_subsystem = "windows"]`, entao nem o app nem o servidor MCP filho abrem aquela janela preta de console. O stdio por pipe continua funcionando (subsystem so controla a criacao do console, nao os handles herdados); rodando `--mcp-screen` a mao num terminal, o processo se anexa ao console do pai para mostrar erros.
+> **Nota Windows (`windows_subsystem`)**: propositalmente **nao** usamos `#![windows_subsystem = "windows"]` em release para que o modo `--mcp-screen` mantenha `stdin`/`stdout` funcionais quando invocado por `muse serve` como processo filho stdio. Por isso o binario e console-subsystem e o Windows abre uma janela preta de console junto do app — e o app a esconde na largada (`GetConsoleWindow` + `ShowWindow(SW_HIDE)`, em `src/main.rs`): na GUI, sempre; no modo `--mcp-screen`, so quando o `stdin` vem por pipe (ou seja, quando o host o lancou). Rodando o MCP a mao num terminal, o console e do usuario e nao se mexe nele. O console continua anexado, entao `eprintln!` segue funcionando; so a janela some da tela. A janela pode piscar por um instante antes do hide, porque ele so acontece depois que o processo comeca a rodar.
 
 ### Ubuntu / Debian Linux
 Instale as bibliotecas de sistema necessarias para `eframe`/`egui`, `xcap` (captura de tela) e `enigo` (mouse/teclado):
@@ -43,15 +43,14 @@ cargo run --release
 
 ## A interface
 
-- **Barra lateral:** marca, seletor de projeto, busca, botao **+ Nova sessao** e a lista de sessoes agrupada por projeto (clicar no projeto o escolhe; **Abrir...** ao lado do seletor de projeto abre o seletor de pastas do sistema). O app conecta sozinho ao abrir (e tenta de novo se o host cair); em Configuracoes da para apontar o `muse` e testar. No rodape ficam **Configuracoes** e o estado do host.
+- **Barra lateral:** marca, seletor de projeto, busca, botao **+ Nova sessao** e a lista de sessoes por dia e projeto. O app conecta sozinho ao abrir (e tenta de novo se o host cair); em Configuracoes da para apontar o `muse` e testar. No rodape ficam **Configuracoes** e o estado do host.
 - **Area central:** tela inicial sem sessao; com sessao, a conversa numa coluna de largura fixa (560 px) e o campo de mensagem arredondado. No campo: **Anexar** a esquerda; **modelo** e **Enviar** (ou **Parar (Esc)**) a direita.
-- **Anexos:** imagens (png, jpg, gif, webp, ate 5 MB, ate 7 por mensagem) vao como parte `image` do turno e podem ser enviadas sem texto junto. Outros arquivos entram no texto como `[arquivo anexado: caminho]`, porque o host so aceita texto, imagem e skill (ate 7 documentos por mensagem).
+- **Anexos:** imagens (png, jpg, gif, webp, ate 5 MB, ate 7 por mensagem) vao como parte `image` do turno. Outros arquivos entram no texto como `[arquivo anexado: caminho]`, porque o host so aceita texto, imagem e skill.
 - **Modelo:** a lista vem de `model/list` e a troca usa `session/setModel`.
-- **Tema:** claro ou escuro, escolhido em Configuracoes e salvo.
+- **Tema:** claro ou escuro, escolhido em Configuracoes e salvo. Fundos monocromaticos; a unica cor de destaque para acoes e o azul do Muse **#3B82F6**, sempre com letra branca por cima, igual nos dois temas. Os botoes usam tres variantes do tema central (`primary_button` / `secondary_button` / `ghost_button` em `src/ui/app.rs`): primario azul com letra branca, secundario com fundo do tema e ghost sem moldura, so acendendo no hover — um so primario por tela. Todos tem altura 36 px, raio 8 e respiro lateral 16 (vertical 11). Textos: titulo 20, corpo e botao 14, pequeno 12, monospace 13. Links, selecao e borda de hover/active tambem usam o azul. O botao de confirmar do modal mantem o proprio preenchimento (vermelho de perigo para "Encerrar host", ambar de aviso para "Observar e agir").
+- **Campos de texto:** "Buscar nas sessões", "Programa muse" e "Caminho da pasta" tem 36 px de altura, como os botoes, com margem vertical simetrica de 9 px para o texto ficar centralizado (o `TextEdit` de linha unica do egui alinha o texto no topo por padrao). Na lista de projetos, cada linha mostra so o nome da pasta, com o caminho completo no hover — antes o caminho inteiro ia por baixo do botao Remover.
+- **Aviso de Computer Use (so Windows):** quando o agente usa a tela, uma borda azul em degrade acende nas bordas do monitor (fica acesa ate 4 s apos a ultima acao) e, a cada clique, uma seta azul com anel aparece no ponto clicado por **3 s** (com um glide de 0,30 s vindo do clique anterior, quando ha um). No Linux nao ha borda nem ponteiro.
 - **Confirmacoes:** "Observar e agir" e "Encerrar host" (com turnos em andamento) abrem um modal; Esc cancela.
-- **Sinal de uso da tela:** borda azul nas bordas do monitor e ponteiro onde o agente clicou — so no Windows; no Linux o Computer Use funciona sem esse aviso visual.
-- **MCP e Skills:** botao no rodape da barra lateral abre o painel so de leitura — o servidor `muse-cowork-screen` (nivel atual) e as skills do host na sessao ativa, com busca (o host nao tem como listar servidores MCP, entao so o nosso aparece).
-- **Sessões:** botão direito numa sessão abre o menu — **Duplicar sessão** (copia no host via `session/fork`), **Remover da lista** (só oculta aqui e salva, pois o host não tem como apagar sessão) e **Copiar ID**.
 
 ## Configuracoes
 
@@ -63,11 +62,23 @@ Modos de aprovacao: **Perguntar quando nao houver regra** (`ask` -> `promptUnmat
 
 O servidor MCP embutido (`--mcp-screen`) implementa tres niveis de seguranca (`SafetyLevel`):
 1. `off` (**Off**): qualquer `tools/call` retorna `isError: true` ("Computer Use desligado").
-2. `observe` (**Observar**, padrao): so `take_screenshot` funciona (redimensionado para no maximo 1280px de largura em JPEG); ferramentas de input (`mouse_click`, `type_text`, `key_press`) sao recusadas.
-3. `act` (**Observar e agir**): habilita captura e input (`mouse_click`, `type_text`, `key_press`). Na UI, mudar para este nivel exige confirmacao explicita em dialogo na primeira vez; depois fica salvo e volta igual ao reabrir o app (a borda azul avisa quando esta ativo).
+2. `observe` (**Observar**, padrao): so `take_screenshot` funciona (redimensionado para no maximo 1280px de largura em JPEG, qualidade 80); ferramentas de input (`mouse_click`, `type_text`, `key_press`) sao recusadas.
+3. `act` (**Observar e agir**): habilita captura e input (`mouse_click`, `type_text`, `key_press`). Na UI, mudar para este nivel exige confirmacao explicita em dialogo na primeira vez da sessao — e "Observar e agir" nunca volta sozinho ao abrir o app: o nivel salvo volta como "Observar" a cada execucao (`safe_start_level`), entao a confirmacao e pedida de novo.
+
+### Computer Use com comportamento humano
+O input e feito para o usuario ver o servico acontecendo, nao so o resultado:
+- `mouse_click` desliza o cursor de onde ele esta ate o ponto em 12 passos com ease-out (~300 ms), cai exatamente no alvo, espera 80 ms e so entao clica (~380 ms no total). A descricao da ferramenta pede para preferir clicar com o mouse a abrir coisas pelo teclado.
+- `type_text` digita letra por letra (30 ms por tecla; 5 ms por tecla em textos com mais de 300 caracteres), ate o limite de 10.000 caracteres. Um texto de 300 caracteres leva ~9 s; um de 10.000, ~50 s.
+- A cada clique, o overlay mostra a seta azul no ponto por 3 s (so Windows; veja "A interface").
+
+### Coordenadas e precisao
+- `take_screenshot` devolve a imagem JPEG (no maximo 1280 px de largura) e, num segundo bloco de texto, as dimensoes: `"<largura>x<altura> original=<largura>x<altura> scale=<escala>"`. O agente recebe, portanto, as dimensoes originais e a escala.
+- `mouse_click` usa coordenadas **no espaco da ultima screenshot**: o servidor remapeia para pixels reais da tela (`map_click_coordinates`). O arredondamento de ida e volta impoe no maximo **1 px real de erro** numa tela 1920x1080 (escala 2/3) e numa 2560x1440 (escala 1/2); o passo minimo enderecavel e de 1,5 px real (1920) e 2 px real (2560). Para botoes e campos comuns isso e desprezivel; para alvos muito pequenos (icone de ~8-12 px, que vira ~4-8 px na screenshot) o erro e a perda de detalhe do JPEG pesam.
+- Sem nenhuma screenshot anterior, nao ha o que remapear: as coordenadas sao usadas como pixels reais, sem aviso. Clique sempre depois de uma screenshot.
+- A captura (`screen`) e o clique cobrem so o monitor primario; `active_window` soma a origem da janela ativa as coordenadas. Se a janela se moveu depois da screenshot, a origem usada e a antiga.
 
 ### Troca dinamica sem reiniciar (`--level-file`)
-Quando uma sessao e iniciada com nivel diferente de `Off`, a UI registra o proprio binario em `session/start.config.mcpServers` com `--mcp-screen --level-file <caminho>`. `tools/list` traz sempre as quatro ferramentas (o host le a lista uma vez, ao subir o servidor); a cada `tools/call` o servidor relê esse arquivo e confere o nivel. Quando `--level-file` esta presente, ele prevalece sobre `--level` e opera **fail-closed**: se o arquivo estiver ilegivel ou contiver texto invalido, o servidor assume `Off`. Tambem assume `Off` se o arquivo ficar mais de 10 s sem ser tocado (data de modificacao): o app faz essa batida a cada 2 s e, se morrer, a permissao fecha sozinha. Quem usa `--level-file` fora do app precisa tocar o arquivo de tempos em tempos. Cada janela usa o proprio arquivo (`computer_use_level_<pid>.txt`).
+Quando uma sessao e iniciada com nivel diferente de `Off`, a UI registra o proprio binario em `session/start.config.mcpServers` com `--mcp-screen --level-file <caminho>`. `tools/list` traz sempre as quatro ferramentas (o host le a lista uma vez, ao subir o servidor); a cada `tools/call` o servidor relê esse arquivo e confere o nivel — ou seja, mudar o nivel na UI vale para a **proxima** chamada, sem reiniciar o servidor. Uma chamada ja em andamento nao e interrompida se o nivel mudar no meio dela: o nivel so e conferido antes de executar a ferramenta, entao um `type_text` longo continua digitando ate o fim mesmo depois de revogado. Quando `--level-file` esta presente, ele prevalece sobre `--level` e opera **fail-closed**: se o arquivo estiver ilegivel ou contiver texto invalido, o servidor assume `Off`. Tambem assume `Off` se o arquivo ficar mais de 10 s sem ser tocado (data de modificacao): o app faz essa batida a cada 2 s e, se morrer, a permissao fecha sozinha. Quem usa `--level-file` fora do app precisa tocar o arquivo de tempos em tempos. Cada janela usa o proprio arquivo (`computer_use_level_<pid>.txt`).
 
 ### Limites do Wayland (Linux)
 Em sessoes Wayland puras:

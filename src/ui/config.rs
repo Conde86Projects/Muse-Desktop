@@ -22,14 +22,6 @@ pub struct AppConfig {
     pub computer_use_level: SafetyLevel,
     #[serde(default)]
     pub dark_theme: bool,
-    /// Sessoes ocultadas pelo usuario ("Remover da lista"): o host nao tem como
-    /// apagar sessao, entao a lista so esconde. Campo novo com default para nao
-    /// invalidar o `config.json` de quem ja usa o app.
-    #[serde(default)]
-    pub hidden_sessions: Vec<String>,
-    /// Ultimo projeto escolhido na barra lateral: volta selecionado ao reabrir o app.
-    #[serde(default)]
-    pub last_project: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -39,21 +31,7 @@ impl Default for AppConfig {
             muse_binary: default_muse_binary().to_string(),
             computer_use_level: SafetyLevel::ObserveOnly,
             dark_theme: false,
-            hidden_sessions: Vec::new(),
-            last_project: None,
         }
-    }
-}
-
-impl AppConfig {
-    /// Tira o projeto da lista e esquece-o como ultimo projeto. Devolve o primeiro que sobrou e
-    /// ainda existe no disco: o candidato a ficar escolhido no lugar dele.
-    pub(crate) fn remove_project(&mut self, project: &str) -> Option<String> {
-        self.projects.retain(|p| p != project);
-        if self.last_project.as_deref() == Some(project) {
-            self.last_project = None;
-        }
-        self.projects.iter().find(|p| Path::new(p).exists()).cloned()
     }
 }
 
@@ -159,20 +137,22 @@ pub(crate) fn spawn_level_heartbeat(
     });
 }
 
-pub(crate) fn load_config() -> AppConfig {
-    load_config_from(&config_file_path())
+/// "Observar e agir" nunca volta sozinho: exige a confirmacao de novo a cada execucao.
+pub(crate) fn safe_start_level(saved: SafetyLevel) -> SafetyLevel {
+    match saved {
+        SafetyLevel::ObserveAndAct => SafetyLevel::ObserveOnly,
+        other => other,
+    }
 }
 
-/// Arquivo ausente: padrao. Arquivo ilegivel: guarda uma copia em `config.json.bad` antes do padrao,
-/// senao a proxima gravacao apagaria projetos e sessoes ocultas por causa de um erro de digitacao.
-pub(crate) fn load_config_from(path: &Path) -> AppConfig {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return AppConfig::default();
-    };
-    serde_json::from_str(&text).unwrap_or_else(|_| {
-        let _ = std::fs::copy(path, path.with_extension("json.bad"));
-        AppConfig::default()
-    })
+pub(crate) fn load_config() -> AppConfig {
+    let path = config_file_path();
+    let mut cfg: AppConfig = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    cfg.computer_use_level = safe_start_level(cfg.computer_use_level);
+    cfg
 }
 
 /// Grava em arquivo temporario e renomeia: uma queda no meio nao deixa o config cortado.
@@ -202,6 +182,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn safe_start_level_never_restores_act() {
+        assert_eq!(
+            safe_start_level(SafetyLevel::ObserveAndAct),
+            SafetyLevel::ObserveOnly
+        );
+        assert_eq!(
+            safe_start_level(SafetyLevel::ObserveOnly),
+            SafetyLevel::ObserveOnly
+        );
+        assert_eq!(safe_start_level(SafetyLevel::Off), SafetyLevel::Off);
+    }
+
+    #[test]
     fn instance_lock_refuses_a_second_holder_and_frees_on_drop() {
         let dir = std::env::temp_dir().join(format!("muse-lock-{}", uuid::Uuid::now_v7()));
         let first = acquire_instance_lock_at(&dir).unwrap();
@@ -209,34 +202,6 @@ mod tests {
         assert!(acquire_instance_lock_at(&dir).is_err());
         drop(first);
         assert!(acquire_instance_lock_at(&dir).unwrap().is_some());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[test]
-    fn removing_a_project_forgets_it_and_offers_the_first_one_that_exists() {
-        let dir = std::env::temp_dir().join(format!("muse-rm-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let alive = dir.to_string_lossy().into_owned();
-        let mut cfg = AppConfig::default();
-        cfg.projects = vec!["C:/atual".into(), "C:/apagada-ha-tempos".into(), alive.clone()];
-        cfg.last_project = Some("C:/atual".into());
-        assert_eq!(cfg.remove_project("C:/atual"), Some(alive.clone()));
-        assert_eq!(cfg.projects.len(), 2);
-        assert_eq!(cfg.last_project, None);
-        assert_eq!(cfg.remove_project(&alive), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[test]
-    fn broken_config_is_kept_as_bad_copy_and_defaults_load() {
-        let dir = std::env::temp_dir().join(format!("muse-bad-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.json");
-        std::fs::write(&path, "{ \"projects\": [\"C:/a\"], ").unwrap();
-        assert!(load_config_from(&path).projects.is_empty());
-        assert_eq!(
-            std::fs::read_to_string(path.with_extension("json.bad")).unwrap(),
-            "{ \"projects\": [\"C:/a\"], "
-        );
-        assert!(load_config_from(&dir.join("nao-existe.json")).projects.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

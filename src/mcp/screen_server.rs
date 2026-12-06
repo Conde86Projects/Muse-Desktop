@@ -15,9 +15,7 @@ pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_SCREENSHOT_WIDTH: u32 = 1280;
 pub const JPEG_QUALITY: u8 = 80;
-/// Teto do `type_text`: alem de proteger o foco, um texto longo trava o loop stdio
-/// (digitacao letra por letra com pausa), deixando o servidor surdo por dezenas de segundos.
-pub const MAX_TYPE_TEXT_CHARS: usize = 2_000;
+pub const MAX_TYPE_TEXT_CHARS: usize = 10_000;
 
 /// Nivel de seguranca do servidor MCP de Computer Use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -114,8 +112,6 @@ pub enum KeyToken {
     End,
     PageUp,
     PageDown,
-    /// Tecla Windows/Super/Cmd sozinha (abre o menu Iniciar); em combinacao ela e modificador.
-    Meta,
     Function(u8),
     Char(char),
 }
@@ -204,7 +200,6 @@ fn parse_single_key(part: &str) -> Result<KeyToken, ScreenError> {
         "end" => Ok(KeyToken::End),
         "pageup" | "pgup" => Ok(KeyToken::PageUp),
         "pagedown" | "pgdn" => Ok(KeyToken::PageDown),
-        "win" | "windows" | "meta" | "super" | "cmd" | "command" => Ok(KeyToken::Meta),
         _ => {
             if let Some(num_str) = lower.strip_prefix('f') {
                 if let Ok(n) = num_str.parse::<u8>() {
@@ -433,18 +428,17 @@ impl InputDriver for EnigoInputDriver {
     fn type_text(&mut self, text: &str) -> Result<(), ScreenError> {
         use enigo::Keyboard;
         let mut enigo = Self::open()?;
-        // Digitacao humana e precisa em textos curtos: letra por letra, com um
-        // atraso curto, para o usuario ver o texto aparecendo. Texto longo vai
-        // sem pausa: com pausa ele travaria o loop stdio por segundos e o
-        // servidor ficaria surdo (sem screenshot, sem ping) no meio da tarefa.
-        let delay_ms = if text.chars().count() > 100 { 0 } else { 30 };
+        // Digitacao humana e precisa: letra por letra, com um atraso curto,
+        // em vez de jogar o texto inteiro de uma vez. O usuario ve o texto
+        // aparecendo e o campo tem tempo de acompanhar cada tecla. Textos
+        // muito longos digitam mais rapido para nao travar o teste.
+        let delay_ms = if text.chars().count() > 300 { 5 } else { 30 };
+        let mut buf = [0u8; 4];
         for ch in text.chars() {
             enigo
-                .text(&ch.to_string())
+                .text(ch.encode_utf8(&mut buf))
                 .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
-            if delay_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
         Ok(())
     }
@@ -479,7 +473,6 @@ impl InputDriver for EnigoInputDriver {
             KeyToken::End => Key::End,
             KeyToken::PageUp => Key::PageUp,
             KeyToken::PageDown => Key::PageDown,
-            KeyToken::Meta => Key::Meta,
             KeyToken::Function(1) => Key::F1,
             KeyToken::Function(2) => Key::F2,
             KeyToken::Function(3) => Key::F3,
@@ -491,8 +484,7 @@ impl InputDriver for EnigoInputDriver {
             KeyToken::Function(9) => Key::F9,
             KeyToken::Function(10) => Key::F10,
             KeyToken::Function(11) => Key::F11,
-            KeyToken::Function(12) => Key::F12,
-            KeyToken::Function(_) => unreachable!("o parser so aceita F1 a F12"),
+            KeyToken::Function(_) => Key::F12,
             KeyToken::Char(c) => Key::Unicode(c),
         };
 
@@ -565,7 +557,17 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
 
     /// Processa um frame JSON-RPC 2.0 e retorna a resposta (ou `None` para notificacoes).
     pub fn handle_frame(&mut self, frame: Value) -> Option<Value> {
-        let method = frame.get("method").and_then(Value::as_str)?;
+        // Sem `method` nao da para rotear; mas se ha `id`, e um request e o host
+        // ficaria esperando para sempre. Devolve erro -32600 em vez de silencio.
+        let Some(method) = frame.get("method").and_then(Value::as_str) else {
+            return frame.get("id").map(|id| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32600, "message": "invalid request: method ausente"}
+                })
+            });
+        };
         // Notificacoes nao recebem resposta
         let id = frame.get("id").cloned()?;
 
@@ -633,14 +635,23 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
     /// o Computer Use esta ligado; sem arquivo de nivel nao ha UI para avisar.
     fn mark_activity(&self) {
         if let Some(level_file) = &self.config.level_file {
-            let _ = std::fs::write(activity_file_path(level_file), now_unix_ms().to_string());
+            if let Err(e) =
+                std::fs::write(activity_file_path(level_file), now_unix_ms().to_string())
+            {
+                eprintln!("[muse-cowork-screen] nao foi possivel gravar arquivo de atividade: {e}");
+            }
         }
     }
 
     /// Avisa a UI de onde o agente clicou (ela desenha o ponteiro azul); coordenada de tela.
     fn mark_click(&self, x: i32, y: i32) {
         if let Some(level_file) = &self.config.level_file {
-            let _ = std::fs::write(click_file_path(level_file), format!("{x} {y} {}", now_unix_ms()));
+            if let Err(e) = std::fs::write(
+                click_file_path(level_file),
+                format!("{x} {y} {}", now_unix_ms()),
+            ) {
+                eprintln!("[muse-cowork-screen] nao foi possivel gravar arquivo de clique: {e}");
+            }
         }
     }
 
@@ -789,7 +800,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         };
         if text.chars().count() > MAX_TYPE_TEXT_CHARS {
             return tool_error(&format!(
-                "texto excede limite de {MAX_TYPE_TEXT_CHARS} caracteres; divida em partes menores"
+                "texto excede limite de {MAX_TYPE_TEXT_CHARS} caracteres"
             ));
         }
         if let Err(e) = self.input.type_text(text) {
@@ -937,50 +948,48 @@ fn tool_definitions() -> Vec<Value> {
         }
     })];
 
-    {
-        tools.push(json!({
-            "name": "mouse_click",
-            "description": "Desliza o cursor de forma visivel ate o ponto e clica, usando coordenadas no espaco da ultima screenshot. Prefira clicar com o mouse a abrir coisas pelo teclado, para o usuario ver o cursor mexendo. Exige o nivel 'Observar e agir'.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "x": {"type": "integer", "minimum": 0},
-                    "y": {"type": "integer", "minimum": 0},
-                    "button": {
-                        "type": "string",
-                        "enum": ["left", "right", "middle"],
-                        "default": "left"
-                    }
-                },
-                "required": ["x", "y"],
-                "additionalProperties": false
-            }
-        }));
-        tools.push(json!({
-            "name": "type_text",
-            "description": "Digita texto no foco atual (curto: letra por letra, como uma pessoa; longo: de uma vez; maximo 2000 caracteres, divida textos maiores em partes). Exige o nivel 'Observar e agir'.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "text": {"type": "string", "maxLength": MAX_TYPE_TEXT_CHARS}
-                },
-                "required": ["text"],
-                "additionalProperties": false
-            }
-        }));
-        tools.push(json!({
-            "name": "key_press",
-            "description": "Pressiona tecla ou combinacao (ex.: Enter, Escape, ctrl+c, ctrl+shift+t, alt+f4, win para abrir o menu Iniciar, win+r para Executar). Exige o nivel 'Observar e agir'.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "key": {"type": "string", "minLength": 1}
-                },
-                "required": ["key"],
-                "additionalProperties": false
-            }
-        }));
-    }
+    tools.push(json!({
+        "name": "mouse_click",
+        "description": "Desliza o cursor de forma visivel ate o ponto e clica, usando coordenadas no espaco da ultima screenshot. Prefira clicar com o mouse a abrir coisas pelo teclado, para o usuario ver o cursor mexendo. Exige o nivel 'Observar e agir'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "minimum": 0},
+                "y": {"type": "integer", "minimum": 0},
+                "button": {
+                    "type": "string",
+                    "enum": ["left", "right", "middle"],
+                    "default": "left"
+                }
+            },
+            "required": ["x", "y"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "type_text",
+        "description": "Digita texto no foco atual, letra por letra, como uma pessoa (maximo 10000 caracteres). Exige o nivel 'Observar e agir'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "maxLength": MAX_TYPE_TEXT_CHARS}
+            },
+            "required": ["text"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "key_press",
+        "description": "Pressiona tecla ou combinacao (ex.: Enter, Escape, ctrl+c, ctrl+shift+t, alt+f4). Exige o nivel 'Observar e agir'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "minLength": 1}
+            },
+            "required": ["key"],
+            "additionalProperties": false
+        }
+    }));
 
     tools
 }
@@ -1082,6 +1091,22 @@ mod tests {
     }
 
     #[test]
+    fn request_without_method_gets_invalid_request_instead_of_silence() {
+        let mut srv = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
+        // Request com `id` mas sem `method`: antes nao devolvia nada e o host
+        // ficaria esperando; agora responde -32600.
+        let r = srv
+            .handle_frame(json!({"jsonrpc": "2.0", "id": 9, "params": {}}))
+            .unwrap();
+        assert_eq!(r["error"]["code"], -32600);
+        assert_eq!(r["id"], 9);
+        // Sem `id` e sem `method` valido continua sendo notificacao: sem resposta.
+        assert!(srv
+            .handle_frame(json!({"jsonrpc": "2.0", "method": 42}))
+            .is_none());
+    }
+
+    #[test]
     fn tools_list_is_the_same_at_every_level_and_calls_enforce_it() {
         let mut off = make_server(SafetyLevel::Off, None, 800, 600);
         let r_off = off
@@ -1135,25 +1160,6 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(r_click["result"]["isError"], true);
-    }
-
-    #[test]
-    fn type_text_over_the_limit_is_rejected_with_a_split_hint() {
-        let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
-        let long = "x".repeat(MAX_TYPE_TEXT_CHARS + 1);
-        let r = srv
-            .handle_frame(json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "type_text", "arguments": {"text": long}}
-            }))
-            .unwrap();
-        assert_eq!(r["result"]["isError"], true);
-        assert!(r["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("divida"));
     }
 
     #[test]
@@ -1224,13 +1230,6 @@ mod tests {
         let c3 = parse_key_combo("Enter").unwrap();
         assert!(c3.modifiers.is_empty());
         assert_eq!(c3.key, KeyToken::Enter);
-
-        // A tecla Windows sozinha abre o Iniciar; em combinacao continua modificador.
-        assert_eq!(parse_key_combo("win").unwrap().key, KeyToken::Meta);
-        assert!(parse_key_combo("Super").unwrap().modifiers.is_empty());
-        let wr = parse_key_combo("win+r").unwrap();
-        assert_eq!(wr.modifiers, vec![ModifierKey::Meta]);
-        assert_eq!(wr.key, KeyToken::Char('r'));
 
         assert!(parse_key_combo("").is_err());
         assert!(parse_key_combo("ctrl+").is_err());

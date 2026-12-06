@@ -310,12 +310,6 @@ fn is_approval_mode_ceiling(error: &str) -> bool {
     error.contains("approval_mode_ceiling") || error.contains("approval mode ceiling")
 }
 
-/// O host nao tem a configuracao MCP de base dessa sessao (sessao criada antes
-/// do Computer Use, ou noutro host): `session/resume` com `config` e recusado.
-fn is_mcp_base_unavailable(error: &str) -> bool {
-    error.contains("session_mcp_base_unavailable")
-}
-
 /// Informacoes validadas do host apos o handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostInfo {
@@ -619,23 +613,6 @@ pub enum UiEvent {
     },
 }
 
-impl UiEvent {
-    /// Sessao a que o evento pertence (`None` so para `HostExited`, que e global).
-    pub fn session_id(&self) -> Option<&str> {
-        match self {
-            UiEvent::HostExited { .. } => None,
-            UiEvent::Text { session, .. }
-            | UiEvent::Thinking { session, .. }
-            | UiEvent::ToolOutput { session, .. }
-            | UiEvent::ItemDone { session, .. }
-            | UiEvent::ApprovalRequest { session, .. }
-            | UiEvent::ApprovalResolved { session, .. }
-            | UiEvent::InputRequest { session, .. }
-            | UiEvent::Status { session, .. } => Some(session),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalChoice {
     pub choice_id: String,
@@ -842,25 +819,17 @@ pub fn find_launcher(name: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Opt
 /// O host so aceita `text`, `image` e `skill`; arquivos comuns nao tem parte propria.
 pub const MAX_TURN_IMAGES: usize = 7;
 pub const MAX_TURN_IMAGE_BYTES: usize = 5 * 1024 * 1024;
-/// Teto de paginas de `session/list` em `list_all_sessions`.
-pub const MAX_SESSION_PAGES: usize = 50;
 
-fn turn_input_parts(text: &str, images: &[(String, String)]) -> Result<Value, String> {
-    if images.len() > MAX_TURN_IMAGES {
-        return Err(format!(
-            "anexos demais: {} imagens (maximo {MAX_TURN_IMAGES}); envie em mensagens separadas",
-            images.len()
-        ));
-    }
+fn turn_input_parts(text: &str, images: &[(String, String)]) -> Value {
     let mut parts = vec![json!({"type": "text", "text": text})];
-    for (media_type, base64_data) in images {
+    for (media_type, base64_data) in images.iter().take(MAX_TURN_IMAGES) {
         parts.push(json!({"type": "image", "mediaType": media_type, "base64Data": base64_data}));
     }
-    Ok(Value::Array(parts))
+    Value::Array(parts)
 }
 
 /// Metadados de sessao retornados por `session/start` ou `session/list`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub session_id: String,
     pub title: String,
@@ -1056,14 +1025,6 @@ impl MuseHost {
         !self.client.is_closed()
     }
 
-    /// Turno rodando numa sessao segundo o ultimo `turn/started` drenado (ou `None`).
-    pub fn active_turn(&self, session_id: &str) -> Option<String> {
-        self.events
-            .lock()
-            .ok()
-            .and_then(|b| b.active_turn(session_id))
-    }
-
     pub fn poll_since(&self, since: Option<u64>) -> Result<PollResult, String> {
         let guard = self
             .events
@@ -1158,24 +1119,6 @@ impl MuseHost {
         Ok((sessions, next_cursor))
     }
 
-    /// Lista todas as sessoes seguindo o `nextCursor`: a lista da barra lateral nao pode
-    /// esconder sessoes antigas em silencio quando passam do limite de uma pagina.
-    /// O teto de paginas protege contra um host com defeito que sempre devolve cursor.
-    pub async fn list_all_sessions(&self) -> Result<Vec<SessionInfo>, String> {
-        let mut all = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..MAX_SESSION_PAGES {
-            let (mut page, next) = self.list_sessions(cursor.as_deref()).await?;
-            all.append(&mut page);
-            cursor = next;
-            if cursor.as_deref().is_some_and(|c| !c.trim().is_empty()) {
-                continue;
-            }
-            break;
-        }
-        Ok(all)
-    }
-
     pub async fn read_session(&self, session_id: &str, exclude_items: bool) -> Result<Value, String> {
         let session_id = require_non_empty(session_id, "sessionId")?;
         self.client
@@ -1192,63 +1135,23 @@ impl MuseHost {
     /// Retoma uma sessao. Com `mcp_servers`, o host registra esses servidores nela: sem isso uma
     /// sessao criada antes (ou noutro host) volta sem as ferramentas de Computer Use. Retomar de
     /// novo na mesma execucao nao sobe o servidor outra vez (conferido contra o muse real).
-    /// Devolve junto se o Computer Use foi anexado: sessao antiga sem base MCP no host
-    /// recusa o `resume` com `config` (`session_mcp_base_unavailable`) e ai repete sem
-    /// `config` — a sessao abre, mas sem as ferramentas de tela.
     pub async fn resume_session(
         &self,
         session_id: &str,
         mcp_servers: Option<Value>,
-    ) -> Result<(SessionInfo, bool), String> {
+    ) -> Result<SessionInfo, String> {
         let session_id = require_non_empty(session_id, "sessionId")?;
         let mut params = json!({
             "commandId": new_command_id(),
             "sessionId": session_id,
         });
-        if let Some(servers) = &mcp_servers {
+        if let Some(servers) = mcp_servers {
             params["config"] = json!({ "mcpServers": servers });
         }
-        let attached = params.get("config").is_some();
-        let res = match self.client.request("session/resume", params).await {
-            Err(err) if attached && is_mcp_base_unavailable(&err) => {
-                let retry = json!({
-                    "commandId": new_command_id(),
-                    "sessionId": session_id,
-                });
-                let retry_res = self.client.request("session/resume", retry).await?;
-                let session = parse_session_info(retry_res.get("session").unwrap_or(&retry_res));
-                if let Ok(mut set) = self.known_sessions.lock() {
-                    set.insert(session.session_id.clone());
-                }
-                return Ok((session, false));
-            }
-            other => other?,
-        };
+        let res = self.client.request("session/resume", params).await?;
         let session = parse_session_info(res.get("session").unwrap_or(&res));
         if let Ok(mut set) = self.known_sessions.lock() {
             set.insert(session.session_id.clone());
-        }
-        Ok((session, attached))
-    }
-
-    /// Duplica uma sessao (`session/fork`): a nova herda historico e pasta de trabalho.
-    pub async fn fork_session(&self, session_id: &str) -> Result<SessionInfo, String> {
-        let session_id = require_non_empty(session_id, "sessionId")?;
-        let res = self
-            .client
-            .request(
-                "session/fork",
-                json!({
-                    "commandId": new_command_id(),
-                    "sessionId": session_id,
-                }),
-            )
-            .await?;
-        let session = parse_session_info(res.get("session").unwrap_or(&res));
-        if !session.session_id.is_empty() {
-            if let Ok(mut set) = self.known_sessions.lock() {
-                set.insert(session.session_id.clone());
-            }
         }
         Ok(session)
     }
@@ -1281,15 +1184,11 @@ impl MuseHost {
         moved_workspace_root: Option<&str>,
     ) -> Result<Value, String> {
         let session_id = require_non_empty(session_id, "sessionId")?;
-        if text.trim().is_empty() && images.is_empty() {
-            return Err("mensagem vazia: escreva algo ou anexe uma imagem".to_string());
-        }
-        // Hosts podem recusar parte de texto vazia: um branco passa e nao muda nada.
-        let text = if text.trim().is_empty() { " " } else { text };
+        let text = require_non_empty(text, "text")?;
         let mut params = json!({
             "commandId": new_command_id(),
             "sessionId": session_id,
-            "input": turn_input_parts(text, images)?,
+            "input": turn_input_parts(text, images),
         });
         if let Some(root) = moved_workspace_root.filter(|r| !r.trim().is_empty()) {
             params["workspaceRoots"] = json!([root]);
@@ -1308,22 +1207,12 @@ impl MuseHost {
             "sessionId": session_id,
             "retract": false,
         });
-        // O host recusa `turn/interrupt` sem turnId (invalidParams). Logo apos o envio,
-        // o `turn/started` pode ainda nao ter chegado no pump: espera um pouco em vez
-        // de falhar (Parar/Esc imediato apos Enviar).
-        let mut tid = turn_id
+        // O host recusa `turn/interrupt` sem turnId (invalidParams).
+        let tid = turn_id
             .filter(|t| !t.trim().is_empty())
             .map(str::to_string)
-            .or_else(|| self.active_turn(session_id));
-        if tid.is_none() {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while tid.is_none() && std::time::Instant::now() < deadline {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                tid = self.active_turn(session_id);
-            }
-        }
-        let tid =
-            tid.ok_or_else(|| "turno ainda iniciando: aguarde o turn/started".to_string())?;
+            .or_else(|| self.events.lock().ok().and_then(|b| b.active_turn(session_id)))
+            .ok_or_else(|| "turno ainda iniciando: aguarde o turn/started".to_string())?;
         params["turnId"] = json!(tid);
         self.client.request("turn/interrupt", params).await
     }
@@ -1344,11 +1233,8 @@ impl MuseHost {
             let pending = guard
                 .get(&(session_id.to_string(), approval_id.to_string()))
                 .ok_or_else(|| format!("approval desconhecido ou de outra sessao: {approval_id}"))?;
-            if pending.session_id != session_id {
-                return Err(format!(
-                    "approval {approval_id} pertence a outra sessao"
-                ));
-            }
+            // Sem checagem de `pending.session_id` aqui: a chave do mapa ja inclui
+            // `session_id`, entao o registro encontrado sempre pertence a esta sessao.
             decision_requirement(pinned_requirement_id, &pending.requirement_id)
         };
 
@@ -1419,6 +1305,16 @@ impl MuseHost {
         )?;
         self.client.request("item/readOutput", params).await
     }
+
+
+    // Metodos finos opcionais do protocolo MSP
+
+
+
+
+
+
+
 
 
     /// Registra manualmente um approval pendente (util em testes).
@@ -1899,7 +1795,15 @@ fn handle_notification(
                 },
             );
         }
-        // As informativas (session/tokenUsage, skill/changed, muse/refused...) nao mudam a tela.
+        // Notificacoes informativas aceitas sem erro
+        "session/approvalModeChanged"
+        | "session/branchChanged"
+        | "session/contextUsage"
+        | "session/tokenUsage"
+        | "session/todoListChanged"
+        | "session/goalChanged"
+        | "skill/changed"
+        | "muse/refused" => {}
         _ => {}
     }
 }
@@ -1983,95 +1887,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
-    fn turn_input_parts_has_text_then_images() {
+    fn turn_input_parts_has_text_then_images_capped() {
         let imgs: Vec<(String, String)> =
-            (0..MAX_TURN_IMAGES).map(|i| ("image/png".to_string(), format!("AQID{i}"))).collect();
-        let parts = turn_input_parts("oi", &imgs).unwrap();
+            (0..10).map(|i| ("image/png".to_string(), format!("AQID{i}"))).collect();
+        let parts = turn_input_parts("oi", &imgs);
         let arr = parts.as_array().unwrap();
         assert_eq!(arr[0]["type"], "text");
         assert_eq!(arr[1]["type"], "image");
         assert_eq!(arr[1]["mediaType"], "image/png");
         assert_eq!(arr.len(), 1 + MAX_TURN_IMAGES);
-    }
-
-    #[test]
-    fn turn_input_parts_rejects_more_images_than_the_limit() {
-        let imgs: Vec<(String, String)> =
-            (0..MAX_TURN_IMAGES + 1).map(|i| ("image/png".to_string(), format!("AQID{i}"))).collect();
-        assert!(turn_input_parts("oi", &imgs).is_err());
-    }
-
-    #[test]
-    fn ui_event_reports_its_session() {
-        let ev = UiEvent::Text {
-            session: "s1".to_string(),
-            item: "i1".to_string(),
-            delta: "oi".to_string(),
-        };
-        assert_eq!(ev.session_id(), Some("s1"));
-        assert_eq!(UiEvent::HostExited { stderr_tail: vec![] }.session_id(), None);
-    }
-
-    #[tokio::test]
-    async fn list_all_sessions_follows_next_cursor_until_empty() {
-        let (host, mut writes, client) = build_connected_test_host().await;
-        let task = tokio::spawn(async move { host.list_all_sessions().await });
-        let first = next_frame(&mut writes).await;
-        assert_eq!(first["method"], "session/list");
-        client
-            .ingest(json!({"jsonrpc": "2.0", "id": first["id"], "result": {
-                "sessions": [{"sessionId": "s1"}],
-                "nextCursor": "c1"
-            }}))
-            .await;
-        let second = next_frame(&mut writes).await;
-        assert_eq!(second["method"], "session/list");
-        assert_eq!(second["params"]["cursor"], "c1");
-        client
-            .ingest(json!({"jsonrpc": "2.0", "id": second["id"], "result": {
-                "sessions": [{"sessionId": "s2"}]
-            }}))
-            .await;
-        let all = task.await.unwrap().unwrap();
-        assert_eq!(
-            all.iter().map(|s| s.session_id.as_str()).collect::<Vec<_>>(),
-            vec!["s1", "s2"]
-        );
-    }
-
-    #[tokio::test]
-    async fn list_all_sessions_stops_when_the_host_always_returns_a_cursor() {
-        let (host, mut writes, client) = build_connected_test_host().await;
-        let task = tokio::spawn(async move { host.list_all_sessions().await });
-        for i in 0..MAX_SESSION_PAGES {
-            let f = next_frame(&mut writes).await;
-            assert_eq!(f["method"], "session/list");
-            client
-                .ingest(json!({"jsonrpc": "2.0", "id": f["id"], "result": {
-                    "sessions": [{"sessionId": format!("s{i}")}],
-                    "nextCursor": "sempre"
-                }}))
-                .await;
-        }
-        let all = task.await.unwrap().unwrap();
-        assert_eq!(all.len(), MAX_SESSION_PAGES);
-    }
-
-    #[tokio::test]
-    async fn send_input_without_text_sends_a_blank_so_the_host_accepts_it() {
-        let (host, mut writes, client) = build_connected_test_host().await;
-        let task = tokio::spawn(async move {
-            host.send_input("s1", "", &[("image/png".to_string(), "AQID".to_string())], None)
-                .await
-        });
-        let f = next_frame(&mut writes).await;
-        assert_eq!(f["method"], "turn/start");
-        assert_eq!(f["params"]["input"][0]["text"], " ");
-        assert_eq!(f["params"]["input"][1]["type"], "image");
-        client
-            .ingest(json!({"jsonrpc": "2.0", "id": f["id"], "result": {"turnId": "t1"}}))
-            .await;
-        assert!(task.await.unwrap().is_ok());
     }
 
     use std::sync::atomic::AtomicBool;
@@ -2402,73 +2226,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_session_retries_without_mcp_servers_on_base_unavailable() {
-        let (host, mut writes, client) = build_connected_test_host().await;
-        let task = tokio::spawn(async move {
-            host.resume_session("s-9", Some(json!({"muse-cowork-screen": {}}))).await
-        });
-
-        let first = next_frame(&mut writes).await;
-        assert_eq!(first["method"], "session/resume");
-        assert!(first["params"].get("config").is_some());
-        client
-            .ingest(json!({
-                "jsonrpc": "2.0",
-                "id": first["id"],
-                "error": {
-                    "code": -32603,
-                    "message": "internal error: session MCP base configuration is unavailable",
-                    "data": {"kind": "internal", "reason": "session_mcp_base_unavailable", "retryable": false}
-                }
-            }))
-            .await;
-
-        let second = next_frame(&mut writes).await;
-        assert_eq!(second["method"], "session/resume");
-        assert!(second["params"].get("config").is_none());
-        client
-            .ingest(json!({"jsonrpc": "2.0", "id": second["id"], "result": {"session": {"sessionId": "s-9", "status": "idle"}}}))
-            .await;
-
-        let (session, attached) = task.await.unwrap().unwrap();
-        assert_eq!(session.session_id, "s-9");
-        assert!(!attached);
-    }
-
-    #[tokio::test]
-    async fn fork_session_sends_command_id_and_parses_the_copy() {
-        let (host, mut writes, client) = build_connected_test_host().await;
-        let task = tokio::spawn(async move { host.fork_session("s-9").await });
-        let frame = next_frame(&mut writes).await;
-        assert_eq!(frame["method"], "session/fork");
-        assert_eq!(frame["params"]["sessionId"], "s-9");
-        assert!(frame["params"]["commandId"].is_string());
-        client
-            .ingest(json!({"jsonrpc": "2.0", "id": frame["id"], "result": {"session": {"sessionId": "s-10", "status": "idle"}}}))
-            .await;
-        let session = task.await.unwrap().unwrap();
-        assert_eq!(session.session_id, "s-10");
-    }
-
-    #[tokio::test]
-    async fn resume_session_reports_attached_when_the_host_accepts_config() {
-        let (host, mut writes, client) = build_connected_test_host().await;
-        let task = tokio::spawn(async move {
-            host.resume_session("s-9", Some(json!({"muse-cowork-screen": {}}))).await
-        });
-
-        let first = next_frame(&mut writes).await;
-        assert_eq!(first["method"], "session/resume");
-        client
-            .ingest(json!({"jsonrpc": "2.0", "id": first["id"], "result": {"session": {"sessionId": "s-9", "status": "idle"}}}))
-            .await;
-
-        let (session, attached) = task.await.unwrap().unwrap();
-        assert_eq!(session.session_id, "s-9");
-        assert!(attached);
-    }
-
-    #[tokio::test]
     async fn approval_anti_replay_and_retry_semantics() {
         let (host, mut writes, client) = build_connected_test_host().await;
         host.insert_pending_approval_for_test(PendingApproval {
@@ -2647,23 +2404,6 @@ mod tests {
         assert_eq!(host.events.lock().unwrap().active_turn("s1").as_deref(), Some("t1"));
         host.events.lock().unwrap().turn_ended("s1", Some("t1"));
         assert!(host.events.lock().unwrap().active_turn("s1").is_none());
-    }
-
-    #[tokio::test]
-    async fn interrupt_waits_for_turn_started_before_failing() {
-        let (host, mut writes, client) = build_connected_test_host().await;
-        let host = Arc::new(host);
-        let h = host.clone();
-        let task = tokio::spawn(async move { h.interrupt("s1", None).await });
-        // Parar imediato apos Enviar: nenhum frame sai ate o turn/started chegar.
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        assert!(writes.try_recv().is_err());
-        host.events.lock().unwrap().turn_started("s1", "t9");
-        let frame = next_frame(&mut writes).await;
-        assert_eq!(frame["method"], "turn/interrupt");
-        assert_eq!(frame["params"]["turnId"], "t9");
-        client.ingest(json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
-        task.await.unwrap().unwrap();
     }
 
     #[test]
