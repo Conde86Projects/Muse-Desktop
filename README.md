@@ -21,7 +21,7 @@ Para executar o servidor MCP de Computer Use diretamente por stdio:
 cargo run -- --mcp-screen --level observe
 ```
 
-> **Nota Windows (`windows_subsystem`)**: propositalmente **nao** usamos `#![windows_subsystem = "windows"]` em release para que o modo `--mcp-screen` mantenha `stdin`/`stdout` funcionais quando invocado por `muse serve` como processo filho stdio.
+> **Nota Windows (`windows_subsystem`)**: usamos `#![windows_subsystem = "windows"]`, entao nem o app nem o servidor MCP filho abrem aquela janela preta de console. O stdio por pipe continua funcionando (subsystem so controla a criacao do console, nao os handles herdados); rodando `--mcp-screen` a mao num terminal, o processo se anexa ao console do pai para mostrar erros.
 
 ### Ubuntu / Debian Linux
 Instale as bibliotecas de sistema necessarias para `eframe`/`egui`, `xcap` (captura de tela) e `enigo` (mouse/teclado):
@@ -45,10 +45,13 @@ cargo run --release
 
 - **Barra lateral:** marca, seletor de projeto, busca, botao **+ Nova sessao** e a lista de sessoes por dia e projeto. O app conecta sozinho ao abrir (e tenta de novo se o host cair); em Configuracoes da para apontar o `muse` e testar. No rodape ficam **Configuracoes** e o estado do host.
 - **Area central:** tela inicial sem sessao; com sessao, a conversa numa coluna de largura fixa (560 px) e o campo de mensagem arredondado. No campo: **Anexar** a esquerda; **modelo** e **Enviar** (ou **Parar (Esc)**) a direita.
-- **Anexos:** imagens (png, jpg, gif, webp, ate 5 MB, ate 7 por mensagem) vao como parte `image` do turno. Outros arquivos entram no texto como `[arquivo anexado: caminho]`, porque o host so aceita texto, imagem e skill.
+- **Anexos:** imagens (png, jpg, gif, webp, ate 5 MB, ate 7 por mensagem) vao como parte `image` do turno e podem ser enviadas sem texto junto. Outros arquivos entram no texto como `[arquivo anexado: caminho]`, porque o host so aceita texto, imagem e skill (ate 7 documentos por mensagem).
 - **Modelo:** a lista vem de `model/list` e a troca usa `session/setModel`.
 - **Tema:** claro ou escuro, escolhido em Configuracoes e salvo.
 - **Confirmacoes:** "Observar e agir" e "Encerrar host" (com turnos em andamento) abrem um modal; Esc cancela.
+- **Sinal de uso da tela:** borda azul nas bordas do monitor e ponteiro onde o agente clicou — so no Windows; no Linux o Computer Use funciona sem esse aviso visual.
+- **MCP e Skills:** botao no rodape da barra lateral abre o painel so de leitura — o servidor `muse-cowork-screen` (nivel atual) e as skills do host na sessao ativa, com busca (o host nao tem como listar servidores MCP, entao so o nosso aparece).
+- **Sessões:** botão direito numa sessão abre o menu — **Duplicar sessão** (copia no host via `session/fork`), **Remover da lista** (só oculta aqui e salva, pois o host não tem como apagar sessão) e **Copiar ID**.
 
 ## Configuracoes
 

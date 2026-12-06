@@ -22,6 +22,11 @@ pub struct AppConfig {
     pub computer_use_level: SafetyLevel,
     #[serde(default)]
     pub dark_theme: bool,
+    /// Sessoes ocultadas pelo usuario ("Remover da lista"): o host nao tem como
+    /// apagar sessao, entao a lista so esconde. Campo novo com default para nao
+    /// invalidar o `config.json` de quem ja usa o app.
+    #[serde(default)]
+    pub hidden_sessions: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -31,6 +36,7 @@ impl Default for AppConfig {
             muse_binary: default_muse_binary().to_string(),
             computer_use_level: SafetyLevel::ObserveOnly,
             dark_theme: false,
+            hidden_sessions: Vec::new(),
         }
     }
 }

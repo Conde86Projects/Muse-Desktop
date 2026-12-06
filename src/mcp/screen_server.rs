@@ -15,7 +15,9 @@ pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_SCREENSHOT_WIDTH: u32 = 1280;
 pub const JPEG_QUALITY: u8 = 80;
-pub const MAX_TYPE_TEXT_CHARS: usize = 10_000;
+/// Teto do `type_text`: alem de proteger o foco, um texto longo trava o loop stdio
+/// (digitacao letra por letra com pausa), deixando o servidor surdo por dezenas de segundos.
+pub const MAX_TYPE_TEXT_CHARS: usize = 2_000;
 
 /// Nivel de seguranca do servidor MCP de Computer Use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -112,6 +114,8 @@ pub enum KeyToken {
     End,
     PageUp,
     PageDown,
+    /// Tecla Windows/Super/Cmd sozinha (abre o menu Iniciar); em combinacao ela e modificador.
+    Meta,
     Function(u8),
     Char(char),
 }
@@ -200,6 +204,7 @@ fn parse_single_key(part: &str) -> Result<KeyToken, ScreenError> {
         "end" => Ok(KeyToken::End),
         "pageup" | "pgup" => Ok(KeyToken::PageUp),
         "pagedown" | "pgdn" => Ok(KeyToken::PageDown),
+        "win" | "windows" | "meta" | "super" | "cmd" | "command" => Ok(KeyToken::Meta),
         _ => {
             if let Some(num_str) = lower.strip_prefix('f') {
                 if let Ok(n) = num_str.parse::<u8>() {
@@ -428,16 +433,18 @@ impl InputDriver for EnigoInputDriver {
     fn type_text(&mut self, text: &str) -> Result<(), ScreenError> {
         use enigo::Keyboard;
         let mut enigo = Self::open()?;
-        // Digitacao humana e precisa: letra por letra, com um atraso curto,
-        // em vez de jogar o texto inteiro de uma vez. O usuario ve o texto
-        // aparecendo e o campo tem tempo de acompanhar cada tecla. Textos
-        // muito longos digitam mais rapido para nao travar o teste.
-        let delay_ms = if text.chars().count() > 300 { 5 } else { 30 };
+        // Digitacao humana e precisa em textos curtos: letra por letra, com um
+        // atraso curto, para o usuario ver o texto aparecendo. Texto longo vai
+        // sem pausa: com pausa ele travaria o loop stdio por segundos e o
+        // servidor ficaria surdo (sem screenshot, sem ping) no meio da tarefa.
+        let delay_ms = if text.chars().count() > 300 { 0 } else { 30 };
         for ch in text.chars() {
             enigo
                 .text(&ch.to_string())
                 .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
         }
         Ok(())
     }
@@ -472,6 +479,7 @@ impl InputDriver for EnigoInputDriver {
             KeyToken::End => Key::End,
             KeyToken::PageUp => Key::PageUp,
             KeyToken::PageDown => Key::PageDown,
+            KeyToken::Meta => Key::Meta,
             KeyToken::Function(1) => Key::F1,
             KeyToken::Function(2) => Key::F2,
             KeyToken::Function(3) => Key::F3,
@@ -780,7 +788,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         };
         if text.chars().count() > MAX_TYPE_TEXT_CHARS {
             return tool_error(&format!(
-                "texto excede limite de {MAX_TYPE_TEXT_CHARS} caracteres"
+                "texto excede limite de {MAX_TYPE_TEXT_CHARS} caracteres; divida em partes menores"
             ));
         }
         if let Err(e) = self.input.type_text(text) {
@@ -949,7 +957,7 @@ fn tool_definitions() -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "type_text",
-            "description": "Digita texto no foco atual, letra por letra, como uma pessoa (maximo 10000 caracteres). Exige o nivel 'Observar e agir'.",
+            "description": "Digita texto no foco atual (curto: letra por letra, como uma pessoa; longo: de uma vez; maximo 2000 caracteres, divida textos maiores em partes). Exige o nivel 'Observar e agir'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -961,7 +969,7 @@ fn tool_definitions() -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "key_press",
-            "description": "Pressiona tecla ou combinacao (ex.: Enter, Escape, ctrl+c, ctrl+shift+t, alt+f4). Exige o nivel 'Observar e agir'.",
+            "description": "Pressiona tecla ou combinacao (ex.: Enter, Escape, ctrl+c, ctrl+shift+t, alt+f4, win para abrir o menu Iniciar, win+r para Executar). Exige o nivel 'Observar e agir'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1129,6 +1137,25 @@ mod tests {
     }
 
     #[test]
+    fn type_text_over_the_limit_is_rejected_with_a_split_hint() {
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        let long = "x".repeat(MAX_TYPE_TEXT_CHARS + 1);
+        let r = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "type_text", "arguments": {"text": long}}
+            }))
+            .unwrap();
+        assert_eq!(r["result"]["isError"], true);
+        assert!(r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("divida"));
+    }
+
+    #[test]
     fn resize_downscales_large_and_preserves_small() {
         let big = RgbaImage::new(2560, 1440);
         let (_, info_big) = resize_for_screenshot(big, 1280);
@@ -1196,6 +1223,13 @@ mod tests {
         let c3 = parse_key_combo("Enter").unwrap();
         assert!(c3.modifiers.is_empty());
         assert_eq!(c3.key, KeyToken::Enter);
+
+        // A tecla Windows sozinha abre o Iniciar; em combinacao continua modificador.
+        assert_eq!(parse_key_combo("win").unwrap().key, KeyToken::Meta);
+        assert!(parse_key_combo("Super").unwrap().modifiers.is_empty());
+        let wr = parse_key_combo("win+r").unwrap();
+        assert_eq!(wr.modifiers, vec![ModifierKey::Meta]);
+        assert_eq!(wr.key, KeyToken::Char('r'));
 
         assert!(parse_key_combo("").is_err());
         assert!(parse_key_combo("ctrl+").is_err());

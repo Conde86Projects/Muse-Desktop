@@ -174,15 +174,15 @@ mod win {
     use windows::core::w;
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, GetDC, SelectObject,
-        AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-        DIB_RGB_COLORS,
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        BLENDFUNCTION, DIB_RGB_COLORS,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, PeekMessageW,
-        RegisterClassW, ShowWindow, TranslateMessage, UpdateLayeredWindow, MSG, PM_REMOVE,
-        SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
+        PeekMessageW, RegisterClassW, ShowWindow, TranslateMessage, UpdateLayeredWindow, MSG,
+        PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW,
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         WS_POPUP,
     };
@@ -198,12 +198,28 @@ mod win {
     pub fn run(visible: Arc<AtomicBool>, click_file: std::path::PathBuf) {
         // SAFETY: chamadas Win32 numa thread propria; todo handle criado aqui e usado so aqui.
         unsafe {
-            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-            if w <= 0 || h <= 0 {
-                return;
-            }
             let Ok(module) = GetModuleHandleW(None) else { return };
             let instance = HINSTANCE(module.0);
+            // Remonta se o monitor mudar de tamanho/resolucao no meio da sessao.
+            loop {
+                if !run_sized(&visible, &click_file, instance) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Roda o overlay para o tamanho atual de tela. Devolve `true` para remontar
+    /// (monitor mudou) e `false` para encerrar a thread (erro fatal).
+    unsafe fn run_sized(
+        visible: &Arc<AtomicBool>,
+        click_file: &std::path::PathBuf,
+        instance: HINSTANCE,
+    ) -> bool {
+            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            if w <= 0 || h <= 0 {
+                return false;
+            }
             let class = w!("MuseCoworkAgentOverlay");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wnd_proc),
@@ -211,7 +227,7 @@ mod win {
                 lpszClassName: class,
                 ..Default::default()
             };
-            RegisterClassW(&wc);
+            let _ = RegisterClassW(&wc);
             let Ok(hwnd) = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class,
@@ -226,7 +242,7 @@ mod win {
                 Some(instance),
                 None,
             ) else {
-                return;
+                return false;
             };
 
             // Bitmap BGRA com alfa premultiplicado: o degrade e desenhado uma vez so.
@@ -247,10 +263,10 @@ mod win {
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
             let Ok(bitmap) = CreateDIBSection(Some(screen_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
             else {
-                return;
+                return false;
             };
             if bits.is_null() {
-                return;
+                return false;
             }
             let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
             let (wu, hu) = (w as u32, h as u32);
@@ -266,7 +282,7 @@ mod win {
                     pixels[i + 3] = a as u8;
                 }
             }
-            SelectObject(mem_dc, bitmap.into());
+            let old_bmp = SelectObject(mem_dc, bitmap.into());
 
             // Janela pequena do ponteiro do clique (segue o mesmo molde, tamanho fixo).
             let ps = super::POINTER_SIZE as i32;
@@ -284,7 +300,7 @@ mod win {
                 Some(instance),
                 None,
             ) else {
-                return;
+                return false;
             };
             let pinfo = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -302,13 +318,13 @@ mod win {
             let Ok(pbitmap) =
                 CreateDIBSection(Some(screen_dc), &pinfo, DIB_RGB_COLORS, &mut pbits, None, 0)
             else {
-                return;
+                return false;
             };
             if pbits.is_null() {
-                return;
+                return false;
             }
             let pmem_dc = CreateCompatibleDC(Some(screen_dc));
-            SelectObject(pmem_dc, pbitmap.into());
+            let old_pbitmap = SelectObject(pmem_dc, pbitmap.into());
             let pframe =
                 std::slice::from_raw_parts_mut(pbits as *mut u8, super::POINTER_SIZE * super::POINTER_SIZE * 4);
             let arrow = super::render_arrow();
@@ -323,18 +339,23 @@ mod win {
             // O loop vive enquanto o app: a thread e o bitmap morrem com o processo.
             let mut shown = false;
             let mut msg = MSG::default();
+            // A borda respira devagar: repintar a tela cheia a 60 fps queimaria
+            // GPU/bateria a toa. O ponteiro continua a 60 fps (deslize suave).
+            let mut frame: u64 = 0;
             loop {
+                frame = frame.wrapping_add(1);
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                // Clique novo no arquivo do servidor de tela? Recente e diferente do ultimo visto.
-                if let Some((x, y, at)) = std::fs::read_to_string(&click_file)
+                // Clique novo no arquivo do servidor de tela? Recente e diferente do ultimo visto
+                // (vale coordenada nova com o mesmo carimbo: dois cliques no mesmo milissegundo).
+                if let Some((x, y, at)) = std::fs::read_to_string(click_file)
                     .ok()
                     .and_then(|c| crate::mcp::screen_server::parse_click(&c))
                 {
                     let age = crate::mcp::screen_server::now_unix_ms().saturating_sub(at);
-                    if at != last_stamp && age < 2_000 {
+                    if age < 2_000 && (at != last_stamp || (x, y) != target) {
                         last_stamp = at;
                         // So desliza se o ponteiro anterior ainda esta na tela.
                         from = if began.is_some_and(|b| b.elapsed().as_secs_f32() < super::TOTAL_S) {
@@ -396,28 +417,32 @@ mod win {
                         }
                     }
                 }
+                // Borda a ~10 fps: o pulso usa tempo decorrido, entao continua suave.
+                let border_due = frame.is_multiple_of(6);
                 if visible.load(Ordering::Relaxed) {
-                    // Respira devagar entre ~45% e 100%.
-                    let pulse = 0.5 + 0.5 * (start.elapsed().as_secs_f32() * 2.0).sin();
-                    let blend = BLENDFUNCTION {
-                        BlendOp: AC_SRC_OVER as u8,
-                        BlendFlags: 0,
-                        SourceConstantAlpha: (115.0 + 140.0 * pulse) as u8,
-                        AlphaFormat: AC_SRC_ALPHA as u8,
-                    };
-                    let size = SIZE { cx: w, cy: h };
-                    let (origin, src) = (POINT { x: 0, y: 0 }, POINT { x: 0, y: 0 });
-                    let _ = UpdateLayeredWindow(
-                        hwnd,
-                        Some(screen_dc),
-                        Some(&origin),
-                        Some(&size),
-                        Some(mem_dc),
-                        Some(&src),
-                        COLORREF(0),
-                        Some(&blend),
-                        ULW_ALPHA,
-                    );
+                    if border_due || !shown {
+                        // Respira devagar entre ~45% e 100%.
+                        let pulse = 0.5 + 0.5 * (start.elapsed().as_secs_f32() * 2.0).sin();
+                        let blend = BLENDFUNCTION {
+                            BlendOp: AC_SRC_OVER as u8,
+                            BlendFlags: 0,
+                            SourceConstantAlpha: (115.0 + 140.0 * pulse) as u8,
+                            AlphaFormat: AC_SRC_ALPHA as u8,
+                        };
+                        let size = SIZE { cx: w, cy: h };
+                        let (origin, src) = (POINT { x: 0, y: 0 }, POINT { x: 0, y: 0 });
+                        let _ = UpdateLayeredWindow(
+                            hwnd,
+                            Some(screen_dc),
+                            Some(&origin),
+                            Some(&size),
+                            Some(mem_dc),
+                            Some(&src),
+                            COLORREF(0),
+                            Some(&blend),
+                            ULW_ALPHA,
+                        );
+                    }
                     if !shown {
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         shown = true;
@@ -426,9 +451,29 @@ mod win {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                     shown = false;
                 }
+                // Confere o tamanho uma vez por segundo: se mudou, desmonta e o
+                // `run` monta de novo para o monitor novo.
+                if frame.is_multiple_of(60) {
+                    let (nw, nh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+                    if (nw, nh) != (w, h) {
+                        break;
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(16));
             }
-        }
+            // Desmonta sem vazar handles GDI/janelas: a proxima volta do `run` recria.
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = ShowWindow(pointer_hwnd, SW_HIDE);
+            let _ = DestroyWindow(pointer_hwnd);
+            let _ = DestroyWindow(hwnd);
+            SelectObject(mem_dc, old_bmp);
+            SelectObject(pmem_dc, old_pbitmap);
+            let _ = DeleteObject(pbitmap.into());
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(pmem_dc);
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            true
     }
 }
 
