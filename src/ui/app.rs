@@ -2269,7 +2269,7 @@ impl MuseCoworkApp {
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("project_combo")
                     .selected_text(selected_text)
-                    .width(width - 8.0 - 44.0)
+                    .width(width - 8.0 - 72.0)
                     .show_ui(ui, |ui| {
                         for proj in self.config.projects.clone() {
                             let sel = self.selected_project.as_deref() == Some(proj.as_str());
@@ -2283,7 +2283,7 @@ impl MuseCoworkApp {
                     });
                 // Abrir outra pasta como projeto: ao lado do seletor, onde se escolhe o projeto.
                 if ui
-                    .add_enabled(!self.picking_project, secondary_button("+").min_size(egui::vec2(36.0, 36.0)))
+                    .add_enabled(!self.picking_project, secondary_button("Abrir…").min_size(egui::vec2(64.0, 36.0)))
                     .on_hover_text("Abrir projeto…")
                     .clicked()
                 {
@@ -2831,11 +2831,8 @@ impl MuseCoworkApp {
                             paint_paperclip(
                                 ui.painter(),
                                 attach.rect.center(),
-                                if attach_enabled {
-                                    text_primary()
-                                } else {
-                                    ui.visuals().weak_text_color()
-                                },
+                                // Mesmo cinza do texto-guia do campo.
+                                ui.visuals().weak_text_color(),
                             );
                             if attach.clicked() {
                                 want_attach = true;
@@ -3388,12 +3385,12 @@ fn paint_paperclip(painter: &egui::Painter, c: egui::Pos2, color: egui::Color32)
     let points: Vec<egui::Pos2> = path
         .iter()
         .map(|&(x, y)| {
-            // Escala 1,3: o clipe lido a 38 px fica pequeno demais com o tamanho do arame.
-            let (x, y) = (x * 1.3, (y + 0.5) * 1.3);
+            // Escala 1,15: mesma altura do glifo do botao de enviar (cerca de 14 px).
+            let (x, y) = (x * 1.15, (y + 0.5) * 1.15);
             egui::pos2(c.x + x * cos - y * sin, c.y + x * sin + y * cos)
         })
         .collect();
-    painter.add(egui::Shape::line(points, egui::Stroke::new(1.6_f32, color)));
+    painter.add(egui::Shape::line(points, egui::Stroke::new(1.4_f32, color)));
 }
 
 /// Nomes para o usuario; os valores do protocolo (ask/workspace/yolo) ficam por baixo.

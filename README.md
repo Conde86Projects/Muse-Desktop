@@ -43,7 +43,7 @@ cargo run --release
 
 ## A interface
 
-- **Barra lateral:** marca, seletor de projeto, busca, botao **+ Nova sessao** e a lista de sessoes agrupada por projeto (clicar no projeto o escolhe; **Abrir projeto...** no rodape abre o seletor de pastas do sistema). O app conecta sozinho ao abrir (e tenta de novo se o host cair); em Configuracoes da para apontar o `muse` e testar. No rodape ficam **Configuracoes** e o estado do host.
+- **Barra lateral:** marca, seletor de projeto, busca, botao **+ Nova sessao** e a lista de sessoes agrupada por projeto (clicar no projeto o escolhe; **Abrir...** ao lado do seletor de projeto abre o seletor de pastas do sistema). O app conecta sozinho ao abrir (e tenta de novo se o host cair); em Configuracoes da para apontar o `muse` e testar. No rodape ficam **Configuracoes** e o estado do host.
 - **Area central:** tela inicial sem sessao; com sessao, a conversa numa coluna de largura fixa (560 px) e o campo de mensagem arredondado. No campo: **Anexar** a esquerda; **modelo** e **Enviar** (ou **Parar (Esc)**) a direita.
 - **Anexos:** imagens (png, jpg, gif, webp, ate 5 MB, ate 7 por mensagem) vao como parte `image` do turno e podem ser enviadas sem texto junto. Outros arquivos entram no texto como `[arquivo anexado: caminho]`, porque o host so aceita texto, imagem e skill (ate 7 documentos por mensagem).
 - **Modelo:** a lista vem de `model/list` e a troca usa `session/setModel`.
