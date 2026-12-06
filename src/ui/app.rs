@@ -872,6 +872,13 @@ pub struct MuseCoworkApp {
     isolate_worktree: bool,
     approval_mode: String,
     session_filter: String,
+    /// Ctrl+K pediu foco na busca de sessões; consumido em `render_sidebar_body`.
+    focus_session_search: bool,
+    /// Formulário de adição de MCP próprio em Configurações.
+    mcp_new_name: String,
+    mcp_new_command: String,
+    mcp_new_args: String,
+    mcp_form_error: Option<String>,
     sandbox_mode: SandboxMode,
 
     host: Option<Arc<MuseHost>>,
@@ -937,6 +944,11 @@ impl MuseCoworkApp {
             isolate_worktree: false,
             approval_mode: "workspace".to_string(),
             session_filter: String::new(),
+            focus_session_search: false,
+            mcp_new_name: String::new(),
+            mcp_new_command: String::new(),
+            mcp_new_args: String::new(),
+            mcp_form_error: None,
             sandbox_mode: SandboxMode::Workspace,
             host: None,
             host_workspace: None,
@@ -1287,6 +1299,28 @@ impl MuseCoworkApp {
         });
     }
 
+    /// Servidores MCP da sessão: o de tela embutido + os próprios habilitados
+    /// (`AppConfig::custom_mcp_servers_json`), num único objeto. Se o de tela
+    /// falhar, devolve só os próprios — a sessão não falha por causa da tela.
+    /// Devolve `None` se não houver nenhum servidor.
+    fn session_mcp_servers(&self) -> Option<Value> {
+        let mut merged = serde_json::Map::new();
+        if let Ok(screen) = screen_mcp_servers(&self.level_file) {
+            if let Some(obj) = screen.as_object() {
+                merged.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        let custom = self.config.custom_mcp_servers_json();
+        if let Some(obj) = custom.as_object() {
+            merged.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if merged.is_empty() {
+            None
+        } else {
+            Some(Value::Object(merged))
+        }
+    }
+
     fn start_new_session(&mut self) {
         let Some(host) = self.host.clone() else {
             self.banner_error =
@@ -1300,7 +1334,10 @@ impl MuseCoworkApp {
 
         let use_worktree = self.isolate_worktree;
         let approval_mode = self.approval_mode.clone();
-        let level_file = self.level_file.clone();
+        // Sempre registra: com o nível `Off` o servidor lista zero ferramentas, e assim
+        // trocar o nível na barra superior vale também para sessões já abertas.
+        // Calculado aqui (não na tarefa): `session_mcp_servers` lê `self.config`.
+        let mcp_servers = self.session_mcp_servers();
         let tx = self.tx.clone();
 
         self.rt.spawn(async move {
@@ -1336,16 +1373,7 @@ impl MuseCoworkApp {
                 (base_workspace, None)
             };
 
-            // Sempre registra: com o nivel `Off` o servidor lista zero ferramentas, e assim
-            // trocar o nivel na barra superior vale tambem para sessoes ja abertas.
-            let mcp_servers = match screen_mcp_servers(&level_file) {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    let _ = tx.send(AsyncMsg::SendError(e));
-                    None
-                }
-            };
-
+            // O merge (tela + MCPs próprios) já foi feito em `session_mcp_servers`.
             match host
                 .start_session(&session_root, Some(&approval_mode), mcp_servers)
                 .await
@@ -1477,7 +1505,7 @@ impl MuseCoworkApp {
         self.models_for = Some(sid.clone());
         self.models.clear();
         let tx = self.tx.clone();
-        let mcp = screen_mcp_servers(&self.level_file).ok();
+        let mcp = self.session_mcp_servers();
         self.rt.spawn(async move {
             // O host so responde `model/list` de sessao carregada; retomar antes evita o erro
             // `sessionNotLoaded` ao abrir uma sessao antiga logo apos conectar.
@@ -1557,7 +1585,7 @@ impl MuseCoworkApp {
             .get(&session_id)
             .is_some_and(|e| !e.is_empty());
         let tx = self.tx.clone();
-        let mcp = screen_mcp_servers(&self.level_file).ok();
+        let mcp = self.session_mcp_servers();
         self.rt.spawn(async move {
             if let Err(e) = host.resume_session(&session_id, mcp).await {
                 let _ = tx.send(AsyncMsg::SendError(friendly_error("retomar a sessão", &e)));
@@ -1708,6 +1736,113 @@ impl MuseCoworkApp {
                             }
                         }
                     });
+
+                ui.add_space(16.0);
+                section_label(ui, "MCPs");
+                // Servidor embutido: o de Computer Use, sempre presente.
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("muse-cowork-screen").strong());
+                    ui.label(
+                        egui::RichText::new("Embutido — Computer Use")
+                            .small()
+                            .color(text_muted()),
+                    );
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Nível: {}",
+                        self.config.computer_use_level.label_pt()
+                    ))
+                    .small()
+                    .color(text_muted()),
+                );
+                // Servidores próprios: checkbox de habilitado, nome, comando +
+                // args em texto pequeno e Remover. As mudanças são aplicadas
+                // depois do laço, para não mutar a lista durante a iteração.
+                ui.add_space(4.0);
+                let mut toggle: Option<(usize, bool)> = None;
+                let mut remove_mcp: Option<usize> = None;
+                for (idx, server) in self.config.mcp_servers.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let mut enabled = server.enabled;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            toggle = Some((idx, enabled));
+                        }
+                        ui.label(egui::RichText::new(&server.name).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(ghost_button("Remover")).clicked() {
+                                remove_mcp = Some(idx);
+                            }
+                        });
+                    });
+                    let detail = if server.args.is_empty() {
+                        server.command.clone()
+                    } else {
+                        format!("{} {}", server.command, server.args.join(" "))
+                    };
+                    ui.label(egui::RichText::new(detail).small().color(text_muted()));
+                    ui.add_space(4.0);
+                }
+                if let Some((idx, enabled)) = toggle {
+                    if let Some(server) = self.config.mcp_servers.get_mut(idx) {
+                        server.enabled = enabled;
+                    }
+                    self.persist_config();
+                }
+                if let Some(idx) = remove_mcp {
+                    self.config.mcp_servers.remove(idx);
+                    self.persist_config();
+                }
+                ui.add_space(4.0);
+                ui.add_sized(
+                    egui::vec2(ui.available_width(), 36.0),
+                    egui::TextEdit::singleline(&mut self.mcp_new_name)
+                        .hint_text("Nome do servidor")
+                        .margin(egui::Margin::symmetric(12, 9)),
+                );
+                ui.add_space(4.0);
+                ui.add_sized(
+                    egui::vec2(ui.available_width(), 36.0),
+                    egui::TextEdit::singleline(&mut self.mcp_new_command)
+                        .hint_text("Comando (ex.: npx)")
+                        .margin(egui::Margin::symmetric(12, 9)),
+                );
+                ui.add_space(4.0);
+                ui.add_sized(
+                    egui::vec2(ui.available_width(), 36.0),
+                    egui::TextEdit::singleline(&mut self.mcp_new_args)
+                        .hint_text("Argumentos, separados por espaço")
+                        .margin(egui::Margin::symmetric(12, 9)),
+                );
+                ui.add_space(4.0);
+                if ui.add(secondary_button("Adicionar servidor")).clicked() {
+                    let name = self.mcp_new_name.trim().to_string();
+                    let command = self.mcp_new_command.trim().to_string();
+                    let args: Vec<String> = self
+                        .mcp_new_args
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect();
+                    if name.is_empty() {
+                        self.mcp_form_error = Some("Dê um nome ao servidor.".to_string());
+                    } else if command.is_empty() {
+                        self.mcp_form_error = Some("Informe o comando do servidor.".to_string());
+                    } else {
+                        match self.config.add_mcp_server(&name, &command, args) {
+                            Ok(()) => {
+                                self.mcp_new_name.clear();
+                                self.mcp_new_command.clear();
+                                self.mcp_new_args.clear();
+                                self.mcp_form_error = None;
+                                self.persist_config();
+                            }
+                            Err(e) => self.mcp_form_error = Some(e),
+                        }
+                    }
+                }
+                if let Some(err) = &self.mcp_form_error {
+                    ui.label(egui::RichText::new(err).small().color(danger_red()));
+                }
 
                 ui.add_space(16.0);
                 section_label(ui, "Aprovação de ferramentas");
@@ -1946,18 +2081,60 @@ impl MuseCoworkApp {
                 .as_deref()
                 .map(project_name)
                 .unwrap_or_else(|| "Escolher projeto".to_string());
-            egui::ComboBox::from_id_salt("project_combo")
-                .selected_text(selected_text)
-                .width(width - 8.0)
-                .show_ui(ui, |ui| {
-                    for proj in self.config.projects.clone() {
-                        let sel = self.selected_project.as_deref() == Some(proj.as_str());
-                        if ui.selectable_label(sel, project_name(&proj)).clicked() {
-                            self.selected_project = Some(proj);
-                            self.auto_connect = true;
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("project_combo")
+                    .selected_text(selected_text)
+                    .width(width - 44.0)
+                    .show_ui(ui, |ui| {
+                        for proj in self.config.projects.clone() {
+                            let sel = self.selected_project.as_deref() == Some(proj.as_str());
+                            if ui.selectable_label(sel, project_name(&proj)).clicked() {
+                                self.selected_project = Some(proj);
+                                self.auto_connect = true;
+                            }
                         }
-                    }
+                    });
+                // "+" sempre visível: abre Configurações para adicionar projeto.
+                if ui
+                    .add(secondary_button("+").min_size(egui::vec2(36.0, 36.0)))
+                    .on_hover_text("Adicionar projeto")
+                    .clicked()
+                {
+                    self.settings_open = true;
+                }
+            });
+            // Linha compacta: caminho do projeto selecionado, truncado, com o
+            // caminho completo no hover; Remover à direita (mesma lógica de
+            // Configurações › Projetos).
+            if let Some(proj) = self.selected_project.clone() {
+                let mut remove_selected = false;
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2((width - 84.0).max(60.0), 36.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(truncate_summary(&proj, 30))
+                                    .small()
+                                    .color(text_muted()),
+                            )
+                            .on_hover_text(&proj);
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ghost_button("Remover")).clicked() {
+                            remove_selected = true;
+                        }
+                    });
                 });
+                if remove_selected {
+                    self.config.projects.retain(|x| x != &proj);
+                    if self.selected_project.as_deref() == Some(proj.as_str()) {
+                        self.selected_project = self.config.projects.first().cloned();
+                    }
+                    self.persist_config();
+                }
+            }
             ui.add_space(8.0);
 
             let same_workspace = self.selected_project.is_some()
@@ -1998,13 +2175,19 @@ impl MuseCoworkApp {
         // Busca: filtra a lista pelo titulo. Campo de busca com a mesma
         // altura dos botoes (36), com o texto centralizado na vertical.
         // Sem a margem vertical simetrica o texto ficava grudado no topo.
-        ui.add_sized(
+        // O id estavel ("session_search") e o que o Ctrl+K usa para pedir o foco.
+        let search_resp = ui.add_sized(
             egui::vec2(ui.available_width(), 36.0),
             egui::TextEdit::singleline(&mut self.session_filter)
                 .hint_text("Buscar nas sessões")
                 .font(egui::TextStyle::Body)
+                .id_salt("session_search")
                 .margin(egui::Margin::symmetric(12, 9)),
         );
+        if self.focus_session_search {
+            ui.memory_mut(|mem| mem.request_focus(search_resp.id));
+            self.focus_session_search = false;
+        }
         ui.add_space(4.0);
 
         let has_worktree = self.active_session_id.as_ref().is_some_and(|id| {
@@ -2129,10 +2312,11 @@ impl MuseCoworkApp {
             .show(ctx, |ui| {
                 // Barra superior (skill ui_design_system): 56 px, margem lateral
                 // 16, titulo 20 + subtitulo 13, com a linha divisoria do proprio
-                // painel. O grupo de acoes a direita esta vazio por enquanto:
-                // nao existe acao principal na area central para colocar ali;
-                // quando existir, vai ali, com 16 px entre os grupos e 8 px
-                // dentro do grupo.
+                // painel. O grupo de acoes a direita traz so o indicador de
+                // MCPs (status, nao clicavel): 1 do Computer Use embutido +
+                // os proprios habilitados. Quando existir uma acao principal
+                // na area central, ela vai ali, com 16 px entre os grupos e
+                // 8 px dentro do grupo.
                 let (top_title, top_subtitle) = self.top_bar_title();
                 egui::TopBottomPanel::top("topbar")
                     .exact_height(56.0)
@@ -2158,6 +2342,27 @@ impl MuseCoworkApp {
                                             .color(text_muted()),
                                     );
                                 });
+                                // Indicador discreto de MCPs, so status.
+                                let custom_enabled = self
+                                    .config
+                                    .mcp_servers
+                                    .iter()
+                                    .filter(|s| s.enabled)
+                                    .count();
+                                let total = 1 + custom_enabled;
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("MCP: {total}"))
+                                                .small()
+                                                .color(text_muted()),
+                                        )
+                                        .on_hover_text(format!(
+                                            "Computer Use + {custom_enabled} servidores próprios habilitados"
+                                        ));
+                                    },
+                                );
                             },
                         );
                     });
@@ -2925,6 +3130,32 @@ impl eframe::App for MuseCoworkApp {
                 self.settings_open = false;
             } else {
                 self.trigger_interrupt();
+            }
+        }
+
+        // Atalhos de IDE. Nao disparam com Configuracoes ou dialogo de
+        // confirmacao abertos, para nao agir por tras do que esta na tela.
+        // `modifiers.command` e o Ctrl no Windows/Linux (Cmd no Mac).
+        if !self.pending_act_dialog
+            && !self.pending_kill_dialog
+            && !self.settings_open
+            && ctx.input(|i| i.modifiers.command)
+        {
+            // Ctrl+N: mesma condicao do botao "+ Nova sessão" (projeto
+            // selecionado e host conectado a esse workspace).
+            if ctx.input(|i| i.key_pressed(egui::Key::N)) {
+                let connected = self.host.as_ref().is_some_and(|h| h.is_alive());
+                if self.selected_project.is_some()
+                    && self.host_workspace == self.selected_project
+                    && connected
+                {
+                    self.start_new_session();
+                }
+            }
+            // Ctrl+K: foca a busca de sessões (o foco é pedido em
+            // `render_sidebar_body`, pelo id estável do campo).
+            if ctx.input(|i| i.key_pressed(egui::Key::K)) {
+                self.focus_session_search = true;
             }
         }
 

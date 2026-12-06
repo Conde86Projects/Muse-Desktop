@@ -27,7 +27,7 @@ src/mcp/screen_server.rs      -> servidor MCP de tela/mouse/teclado (`off`/`obse
 src/ui/app.rs                -> UI eframe/egui, sessoes, anexos, aprovacoes
 tests/mcp_stdio.rs           -> MCP via stdio com dados simulados
 tests/real_host.rs           -> contra `muse` real (ignorado por padrao, sem gastar cota)
-docs/TESTE-REAL.md           -> roteiro manual de 18 passos na UI
+docs/TESTE-REAL.md           -> roteiro manual de 20 passos na UI
 ```
 
 ## Code Style
@@ -53,7 +53,7 @@ Mapeamento UI -> host: `ask` -> `promptUnmatched`, `workspace` -> `onRequest`, `
 - Unitarios em `src/` com cliente falso (`make_test_client`, `build_connected_test_host`, `next_frame`): handshake, `session/start` com fallback de `approval_mode_ceiling`, `setApprovalMode` envia `mode`, anti-replay de aprovacoes, limites de anexo/saida, `EventBuffer` + `SerializedPoller`.
 - Integracao `tests/mcp_stdio.rs`: `initialize`, `tools/list`, bloqueio de input em `observe`.
 - Real ignorado `tests/real_host.rs`: handshake, `session/list`, `session/start`, `model/list`, `session/setApprovalMode`; nao envia turno para nao gastar cota.
-- Manual `docs/TESTE-REAL.md`: 18 passos (conectar, criar sessao, trocar modelo, texto, imagem pequena/grande, documento, aprovacao, Esc, modo de aprovacao, `observe`/`act` com comportamento humano, tema, encerrar host, banner com host parado, console escondido no Windows, "Observar e agir" nao volta sozinho apos reiniciar).
+- Manual `docs/TESTE-REAL.md`: 20 passos (conectar, criar sessao, trocar modelo, texto, imagem pequena/grande, documento, aprovacao, Esc, modo de aprovacao, `observe`/`act` com comportamento humano, tema, encerrar host, banner com host parado, console escondido no Windows, "Observar e agir" nao volta sozinho apos reiniciar, projetos na sidebar, MCPs em Configuracoes).
 
 ## Boundaries
 - Always: rodar `cargo test` antes de commit; validar entradas (`require_non_empty`, limites de 5 MB / 7 imagens / 64 KiB por bloco); fail-closed no `--level-file` (arquivo ilegivel = `Off`); nunca apagar worktree com alteracoes nao salvas.
@@ -62,7 +62,7 @@ Mapeamento UI -> host: `ask` -> `promptUnmatched`, `workspace` -> `onRequest`, `
 
 ## Success Criteria
 - [ ] `cargo test` passa (testes da lib + `mcp_stdio`), `real_host` passa com `muse` real no PATH.
-- [ ] Os 18 passos de `docs/TESTE-REAL.md` passam no Windows; captura/input degradam sem panico no Wayland sem display.
+- [ ] Os 20 passos de `docs/TESTE-REAL.md` passam no Windows; captura/input degradam sem panico no Wayland sem display.
 - [ ] Trocar modo em Configuracoes atualiza a sessao ativa via `session/setApprovalMode` e vale para novas sessoes; se o host recusar, a seleção volta ao modo anterior com mensagem clara.
 - [ ] `cargo clippy --all-targets -- -D warnings` sem avisos.
 

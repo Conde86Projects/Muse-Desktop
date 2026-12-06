@@ -43,7 +43,7 @@ cargo run --release
 
 ## A interface
 
-- **Barra lateral:** marca, seletor de projeto, busca, botao **+ Nova sessao** e a lista de sessoes por dia e projeto. O app conecta sozinho ao abrir (e tenta de novo se o host cair); em Configuracoes da para apontar o `muse` e testar. No rodape ficam **Configuracoes** e o estado do host.
+- **Barra lateral:** marca, seletor de projeto, busca, botao **+ Nova sessao** e a lista de sessoes por dia e projeto. O app conecta sozinho ao abrir (e tenta de novo se o host cair); em Configuracoes da para apontar o `muse` e testar. No rodape ficam **Configuracoes** e o estado do host. Ao lado do seletor de projeto ha sempre um botao **+** (abre Configuracoes › Projetos); abaixo dele, o caminho do projeto selecionado (truncado, completo no hover) e **Remover**. Atalhos: **Ctrl+N** nova sessao, **Ctrl+K** foca a busca de sessoes, **Esc** fecha Configuracoes e cancela modais.
 - **Area central:** tela inicial sem sessao; com sessao, a conversa numa coluna de largura fixa (560 px) e o campo de mensagem arredondado. No campo: **Anexar** a esquerda; **modelo** e **Enviar** (ou **Parar (Esc)**) a direita.
 - **Anexos:** imagens (png, jpg, gif, webp, ate 5 MB, ate 7 por mensagem) vao como parte `image` do turno. Outros arquivos entram no texto como `[arquivo anexado: caminho]`, porque o host so aceita texto, imagem e skill.
 - **Modelo:** a lista vem de `model/list` e a troca usa `session/setModel`.
@@ -54,7 +54,9 @@ cargo run --release
 
 ## Configuracoes
 
-O botao **Configuracoes** (rodape da barra lateral) abre a janela com: tema, nivel de Computer Use, aprovacao de ferramentas, programa `muse` (`muse` / `muse.exe` no `PATH` ou caminho absoluto), isolamento em git worktree, lista de projetos e **Encerrar host**. Esc fecha a janela. Tudo e salvo em JSON na pasta de configuracao do sistema (`%APPDATA%\muse-cowork-rs\config.json` no Windows ou `~/.config/muse-cowork-rs/config.json` no Linux).
+O botao **Configuracoes** (rodape da barra lateral) abre a janela com: tema, nivel de Computer Use, **MCPs**, aprovacao de ferramentas, programa `muse` (`muse` / `muse.exe` no `PATH` ou caminho absoluto), isolamento em git worktree, lista de projetos e **Encerrar host**. Esc fecha a janela. Tudo e salvo em JSON na pasta de configuracao do sistema (`%APPDATA%\muse-cowork-rs\config.json` no Windows ou `~/.config/muse-cowork-rs/config.json` no Linux).
+
+**MCPs:** a secao mostra o servidor embutido de Computer Use (`muse-cowork-screen`, com o nivel atual) e permite adicionar servidores MCP proprios (nome, comando, argumentos separados por espaco), habilitar/desabilitar e remover cada um. Os habilitados entram no `config.mcpServers` de toda sessao criada ou retomada, junto com o de tela; o nome `muse-cowork-screen` e reservado para o embutido. A barra superior mostra o status: `MCP: N` (1 de tela + proprios habilitados).
 
 Modos de aprovacao: **Perguntar quando nao houver regra** (`ask` -> `promptUnmatched`), **Quando o agente pedir** (`workspace` -> `onRequest`) e **Sem perguntas** (`yolo` -> `allowAll`).
 

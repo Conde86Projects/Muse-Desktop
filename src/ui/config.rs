@@ -22,6 +22,19 @@ pub struct AppConfig {
     pub computer_use_level: SafetyLevel,
     #[serde(default)]
     pub dark_theme: bool,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
+}
+
+/// Servidor MCP proprio (stdio) configurado pelo usuario.
+/// O servidor de Computer Use NAO entra aqui: ele e registrado a parte
+/// em `screen_mcp_servers()` em app.rs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -31,7 +44,65 @@ impl Default for AppConfig {
             muse_binary: default_muse_binary().to_string(),
             computer_use_level: SafetyLevel::ObserveOnly,
             dark_theme: false,
+            mcp_servers: Vec::new(),
         }
+    }
+}
+
+impl AppConfig {
+    /// JSON dos servidores MCP proprios habilitados, no formato que o
+    /// Muse Code espera: {"nome": {"transport": "stdio", "command": "...", "args": [...]}}.
+    /// Servidores desabilitados e entradas com nome ou comando vazio sao ignorados.
+    pub fn custom_mcp_servers_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for server in &self.mcp_servers {
+            if !server.enabled || server.name.is_empty() || server.command.is_empty() {
+                continue;
+            }
+            map.insert(
+                server.name.clone(),
+                serde_json::json!({
+                    "transport": "stdio",
+                    "command": server.command,
+                    "args": server.args,
+                }),
+            );
+        }
+        serde_json::Value::Object(map)
+    }
+
+    /// Adiciona um servidor MCP proprio habilitado. Valida nome e comando
+    /// nao vazios e nome unico (comparacao exata). Em caso de erro, nada muda.
+    pub fn add_mcp_server(
+        &mut self,
+        name: &str,
+        command: &str,
+        args: Vec<String>,
+    ) -> Result<(), String> {
+        if name.is_empty() {
+            return Err("o nome do servidor MCP não pode estar vazio".to_string());
+        }
+        if command.is_empty() {
+            return Err("o comando do servidor MCP não pode estar vazio".to_string());
+        }
+        // Nome reservado do servidor embutido de Computer Use: um servidor
+        // próprio com esse nome o sobrescreveria no merge de session_mcp_servers.
+        if name == "muse-cowork-screen" {
+            return Err(
+                "o nome \"muse-cowork-screen\" é reservado para o servidor de Computer Use"
+                    .to_string(),
+            );
+        }
+        if self.mcp_servers.iter().any(|s| s.name == name) {
+            return Err(format!("já existe um servidor MCP com esse nome: {name}"));
+        }
+        self.mcp_servers.push(McpServerConfig {
+            name: name.to_string(),
+            command: command.to_string(),
+            args,
+            enabled: true,
+        });
+        Ok(())
     }
 }
 
@@ -236,5 +307,99 @@ mod tests {
         assert_eq!(back.projects, vec!["C:/a".to_string()]);
         assert!(!path.with_extension("json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_without_mcp_servers_loads_with_empty_list() {
+        let json = r#"{"projects":[],"muse_binary":"muse","computer_use_level":"ObserveOnly","dark_theme":false}"#;
+        let cfg: AppConfig = serde_json::from_str(json).unwrap();
+        assert!(cfg.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn mcp_servers_round_trip_save_load() {
+        let dir = std::env::temp_dir().join(format!("muse-mcp-{}", uuid::Uuid::now_v7()));
+        let path = dir.join("config.json");
+        let mut cfg = AppConfig::default();
+        cfg.add_mcp_server(
+            "fs",
+            "npx",
+            vec![
+                "-y".into(),
+                "@modelcontextprotocol/server-filesystem".into(),
+            ],
+        )
+        .unwrap();
+        cfg.add_mcp_server("git", "uvx", vec!["mcp-server-git".into()])
+            .unwrap();
+        save_config_to(&path, &cfg).unwrap();
+        let back: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.mcp_servers, cfg.mcp_servers);
+        assert_eq!(back.mcp_servers.len(), 2);
+        assert_eq!(back.mcp_servers[0].name, "fs");
+        assert_eq!(
+            back.mcp_servers[0].args,
+            vec!["-y", "@modelcontextprotocol/server-filesystem"]
+        );
+        assert!(back.mcp_servers.iter().all(|s| s.enabled));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_mcp_servers_json_excludes_disabled_and_empty() {
+        let mut cfg = AppConfig::default();
+        cfg.add_mcp_server("ativo", "cmd-a", vec!["--x".into()])
+            .unwrap();
+        cfg.add_mcp_server("inativo", "cmd-b", vec![]).unwrap();
+        cfg.mcp_servers[1].enabled = false;
+        // Entradas invalidas que nao passariam por add_mcp_server:
+        cfg.mcp_servers.push(McpServerConfig {
+            name: "".into(),
+            command: "cmd-c".into(),
+            args: vec![],
+            enabled: true,
+        });
+        cfg.mcp_servers.push(McpServerConfig {
+            name: "sem-cmd".into(),
+            command: "".into(),
+            args: vec![],
+            enabled: true,
+        });
+        let json = cfg.custom_mcp_servers_json();
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.len(), 1);
+        let entry = &obj["ativo"];
+        assert_eq!(entry["transport"], "stdio");
+        assert_eq!(entry["command"], "cmd-a");
+        assert_eq!(entry["args"], serde_json::json!(["--x"]));
+    }
+
+    #[test]
+    fn add_mcp_server_rejects_duplicate_and_empty_without_changing_list() {
+        let mut cfg = AppConfig::default();
+        cfg.add_mcp_server("fs", "npx", vec![]).unwrap();
+        let err = cfg.add_mcp_server("fs", "outro", vec![]).unwrap_err();
+        assert!(err.contains("já existe um servidor MCP com esse nome"));
+        assert!(cfg
+            .add_mcp_server("", "cmd", vec![])
+            .unwrap_err()
+            .contains("não pode estar vazio"));
+        assert!(cfg
+            .add_mcp_server("novo", "", vec![])
+            .unwrap_err()
+            .contains("não pode estar vazio"));
+        assert_eq!(cfg.mcp_servers.len(), 1);
+        assert_eq!(cfg.mcp_servers[0].command, "npx");
+    }
+
+    #[test]
+    fn add_mcp_server_rejects_reserved_screen_server_name() {
+        let mut cfg = AppConfig::default();
+        let err = cfg
+            .add_mcp_server("muse-cowork-screen", "cmd", vec![])
+            .unwrap_err();
+        assert!(err.contains("reservado"));
+        assert!(cfg.mcp_servers.is_empty());
     }
 }

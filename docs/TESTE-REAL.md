@@ -37,6 +37,8 @@ Marque cada item. Anote o que falhar com a mensagem exibida.
 | 16 | Mensagem com host parado | Banner com causa e proximo passo |
 | 17 | Abrir o app no Windows (duplo clique no exe) | Nenhuma janela preta de console fica aberta junto do app |
 | 18 | Fechar e abrir o app com Computer Use em **Observar e agir** | O nivel volta para **Observar**; ativar "Observar e agir" pede a confirmacao de novo |
+| 19 | Projetos na sidebar | Botao **+** sempre visivel ao lado do seletor; caminho truncado com completo no hover; **Remover** exclui o projeto selecionado sem abrir Configuracoes |
+| 20 | MCPs em Configuracoes | Adicionar um servidor proprio (nome, comando, args), habilitar/desabilitar e remover; a barra superior mostra `MCP: N`; na proxima sessao o servidor aparece nas ferramentas do agente |
 
 ## 3. Ubuntu
 
