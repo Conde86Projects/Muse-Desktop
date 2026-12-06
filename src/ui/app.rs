@@ -2547,7 +2547,7 @@ impl MuseCoworkApp {
 
                 // Area de mensagens + cards
                 let active_sid = self.active_session_id.clone();
-                let available_h = (ui.available_height() - 130.0).max(120.0);
+                let available_h = (ui.available_height() - 170.0).max(120.0);
 
                 // Com sessao a area ocupa a altura toda e o campo de mensagem fica embaixo; na tela de
                 // boas-vindas ela e mais baixa e o campo fica no meio. A altura muda aos poucos, para o
@@ -2759,6 +2759,7 @@ impl MuseCoworkApp {
                 let mut chosen_model: Option<ModelChoice> = None;
                 let mut remove_attachment: Option<usize> = None;
                 let mut want_attach = false;
+                let in_conversation = active_sid.is_some();
 
                 egui::Frame::new()
                     .fill(bg_elevated())
@@ -2862,89 +2863,29 @@ impl MuseCoworkApp {
                                         self.send_composer();
                                     }
                                 }
-                                let current = self
-                                    .models
-                                    .iter()
-                                    .find(|m| m.active)
-                                    .map(|m| m.label.clone())
-                                    .unwrap_or_else(|| "Modelo".to_string());
-                                // O chip abraca o rotulo: mede o texto e soma seta + respiro.
-                                let label_size = ui.ctx().fonts(|fonts| {
-                                    fonts
-                                        .layout_no_wrap(
-                                            current.clone(),
-                                            egui::TextStyle::Small.resolve(ui.style()),
-                                            egui::Color32::TRANSPARENT,
-                                        )
-                                        .size()
-                                });
-                                let (label_w, label_h) = (label_size.x, label_size.y);
-                                // Espacamento do chip fixado aqui e dentro do ComboBox: a mesma conta
-                                // dimensiona o retangulo e o botao, e o texto cai no centro da linha.
-                                let chip_pad = egui::vec2(20.0, 8.0);
-                                let chip_w = (label_w
-                                    + ui.spacing().icon_width
-                                    + ui.spacing().icon_spacing
-                                    + 2.0 * chip_pad.x
-                                    + 6.0)
-                                    .clamp(72.0, 280.0);
-                                ui.add_enabled_ui(has_session && !running && !self.models.is_empty(), |ui| {
-                                    // Chip sem borda, como no app de referencia: so texto + seta. O ComboBox
-                                    // se posiciona no topo da area livre; a celula com a altura dele deixa a
-                                    // linha centralizar, na mesma altura do clipe e do botao de enviar.
-                                    let chip_h = label_h + 2.0 * chip_pad.y;
-                                    let chip_rect = egui::Rect::from_min_size(
-                                        egui::pos2(
-                                            ui.available_rect_before_wrap().right()
-                                                - chip_w
-                                                - chip_pad.x,
-                                            row_cy - chip_h / 2.0,
-                                        ),
-                                        egui::vec2(chip_w + chip_pad.x, chip_h),
-                                    );
-                                    ui.allocate_new_ui(
-                                        egui::UiBuilder::new().max_rect(chip_rect),
-                                        |ui| {
-                                        ui.spacing_mut().button_padding = chip_pad;
-                                        ui.spacing_mut().interact_size.y = chip_h;
-                                        {
-                                            let v = ui.visuals_mut();
-                                            for w in [
-                                                &mut v.widgets.inactive,
-                                                &mut v.widgets.hovered,
-                                                &mut v.widgets.active,
-                                                &mut v.widgets.open,
-                                            ] {
-                                                w.bg_fill = egui::Color32::TRANSPARENT;
-                                                w.weak_bg_fill = egui::Color32::TRANSPARENT;
-                                                w.bg_stroke = egui::Stroke::NONE;
-                                            }
-                                            v.widgets.hovered.bg_fill = hover_fill();
-                                            v.widgets.active.bg_fill = press_fill();
-                                            v.widgets.open.bg_fill = press_fill();
-                                        }
-                                        egui::ComboBox::from_id_salt("model_combo")
-                                            .selected_text(egui::RichText::new(&current).small())
-                                            .width(chip_w)
-                                            .height(38.0)
-                                            .show_ui(ui, |ui| {
-                                                for m in &self.models {
-                                                    if ui.selectable_label(m.active, &m.label).clicked()
-                                                        && !m.active
-                                                    {
-                                                        chosen_model = Some(m.clone());
-                                                    }
-                                                }
-                                            })
-                                            .response
-                                            .on_disabled_hover_text(
-                                                "Disponível com uma sessão aberta, sem turno em andamento e com a lista de modelos carregada.",
-                                            )
-                                    });
-                                });
+                                let model_enabled = has_session && !running && !self.models.is_empty();
+                                if !in_conversation {
+                                    if let Some(m) = model_chip(ui, &self.models, model_enabled, row_cy) {
+                                        chosen_model = Some(m);
+                                    }
+                                }
                             });
                         });
                     });
+                // Em conversa o seletor de modelo desce para logo abaixo da caixa; os botoes ficam dentro.
+                if in_conversation {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 34.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let enabled = has_session && !running && !self.models.is_empty();
+                            let cy = ui.max_rect().center().y;
+                            if let Some(m) = model_chip(ui, &self.models, enabled, cy) {
+                                chosen_model = Some(m);
+                            }
+                        },
+                    );
+                }
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
                     ui.label(egui::RichText::new(&self.status_line).small().color(text_muted()));
@@ -3309,6 +3250,92 @@ impl eframe::App for MuseCoworkApp {
         self.render_act_confirmation_dialog(ctx);
         self.render_kill_confirmation_dialog(ctx);
     }
+}
+
+/// Seletor de modelo (texto + seta, sem borda). `row_cy` e o meio vertical da linha onde ele fica; o
+/// chip encosta na direita da area livre de `ui`. Devolve o modelo escolhido neste quadro.
+fn model_chip(ui: &mut egui::Ui, models: &[ModelChoice], enabled: bool, row_cy: f32) -> Option<ModelChoice> {
+    let mut chosen: Option<ModelChoice> = None;
+                                let current = models
+                                    .iter()
+                                    .find(|m| m.active)
+                                    .map(|m| m.label.clone())
+                                    .unwrap_or_else(|| "Modelo".to_string());
+                                // O chip abraca o rotulo: mede o texto e soma seta + respiro.
+                                let label_size = ui.ctx().fonts(|fonts| {
+                                    fonts
+                                        .layout_no_wrap(
+                                            current.clone(),
+                                            egui::TextStyle::Small.resolve(ui.style()),
+                                            egui::Color32::TRANSPARENT,
+                                        )
+                                        .size()
+                                });
+                                let (label_w, label_h) = (label_size.x, label_size.y);
+                                // Espacamento do chip fixado aqui e dentro do ComboBox: a mesma conta
+                                // dimensiona o retangulo e o botao, e o texto cai no centro da linha.
+                                let chip_pad = egui::vec2(20.0, 8.0);
+                                let chip_w = (label_w
+                                    + ui.spacing().icon_width
+                                    + ui.spacing().icon_spacing
+                                    + 2.0 * chip_pad.x
+                                    + 6.0)
+                                    .clamp(72.0, 280.0);
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    // Chip sem borda, como no app de referencia: so texto + seta. O ComboBox
+                                    // se posiciona no topo da area livre; a celula com a altura dele deixa a
+                                    // linha centralizar, na mesma altura do clipe e do botao de enviar.
+                                    let chip_h = label_h + 2.0 * chip_pad.y;
+                                    let chip_rect = egui::Rect::from_min_size(
+                                        egui::pos2(
+                                            ui.available_rect_before_wrap().right()
+                                                - chip_w
+                                                - chip_pad.x,
+                                            row_cy - chip_h / 2.0,
+                                        ),
+                                        egui::vec2(chip_w + chip_pad.x, chip_h),
+                                    );
+                                    ui.allocate_new_ui(
+                                        egui::UiBuilder::new().max_rect(chip_rect),
+                                        |ui| {
+                                        ui.spacing_mut().button_padding = chip_pad;
+                                        ui.spacing_mut().interact_size.y = chip_h;
+                                        {
+                                            let v = ui.visuals_mut();
+                                            for w in [
+                                                &mut v.widgets.inactive,
+                                                &mut v.widgets.hovered,
+                                                &mut v.widgets.active,
+                                                &mut v.widgets.open,
+                                            ] {
+                                                w.bg_fill = egui::Color32::TRANSPARENT;
+                                                w.weak_bg_fill = egui::Color32::TRANSPARENT;
+                                                w.bg_stroke = egui::Stroke::NONE;
+                                            }
+                                            v.widgets.hovered.bg_fill = hover_fill();
+                                            v.widgets.active.bg_fill = press_fill();
+                                            v.widgets.open.bg_fill = press_fill();
+                                        }
+                                        egui::ComboBox::from_id_salt("model_combo")
+                                            .selected_text(egui::RichText::new(&current).small())
+                                            .width(chip_w)
+                                            .height(38.0)
+                                            .show_ui(ui, |ui| {
+                                                for m in models {
+                                                    if ui.selectable_label(m.active, &m.label).clicked()
+                                                        && !m.active
+                                                    {
+                                                        chosen = Some(m.clone());
+                                                    }
+                                                }
+                                            })
+                                            .response
+                                            .on_disabled_hover_text(
+                                                "Disponível com uma sessão aberta, sem turno em andamento e com a lista de modelos carregada.",
+                                            )
+                                    });
+                                });
+    chosen
 }
 
 /// Botao redondo de enviar (seta) ou parar (quadrado), no formato do app de
