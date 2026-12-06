@@ -45,6 +45,18 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// Tira o projeto da lista e esquece-o como ultimo projeto. Devolve o primeiro que sobrou e
+    /// ainda existe no disco: o candidato a ficar escolhido no lugar dele.
+    pub(crate) fn remove_project(&mut self, project: &str) -> Option<String> {
+        self.projects.retain(|p| p != project);
+        if self.last_project.as_deref() == Some(project) {
+            self.last_project = None;
+        }
+        self.projects.iter().find(|p| Path::new(p).exists()).cloned()
+    }
+}
+
 pub(crate) fn default_muse_binary() -> &'static str {
     #[cfg(windows)]
     {
@@ -197,6 +209,20 @@ mod tests {
         assert!(acquire_instance_lock_at(&dir).is_err());
         drop(first);
         assert!(acquire_instance_lock_at(&dir).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn removing_a_project_forgets_it_and_offers_the_first_one_that_exists() {
+        let dir = std::env::temp_dir().join(format!("muse-rm-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let alive = dir.to_string_lossy().into_owned();
+        let mut cfg = AppConfig::default();
+        cfg.projects = vec!["C:/atual".into(), "C:/apagada-ha-tempos".into(), alive.clone()];
+        cfg.last_project = Some("C:/atual".into());
+        assert_eq!(cfg.remove_project("C:/atual"), Some(alive.clone()));
+        assert_eq!(cfg.projects.len(), 2);
+        assert_eq!(cfg.last_project, None);
+        assert_eq!(cfg.remove_project(&alive), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

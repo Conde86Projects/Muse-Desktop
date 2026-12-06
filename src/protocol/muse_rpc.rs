@@ -1899,15 +1899,7 @@ fn handle_notification(
                 },
             );
         }
-        // Notificacoes informativas aceitas sem erro
-        "session/approvalModeChanged"
-        | "session/branchChanged"
-        | "session/contextUsage"
-        | "session/tokenUsage"
-        | "session/todoListChanged"
-        | "session/goalChanged"
-        | "skill/changed"
-        | "muse/refused" => {}
+        // As informativas (session/tokenUsage, skill/changed, muse/refused...) nao mudam a tela.
         _ => {}
     }
 }

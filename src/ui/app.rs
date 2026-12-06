@@ -2051,14 +2051,12 @@ impl MuseCoworkApp {
                     });
                 }
                 if let Some(p) = remove {
-                    self.config.projects.retain(|x| x != &p);
-                    if self.config.last_project.as_deref() == Some(p.as_str()) {
-                        self.config.last_project = None;
-                    }
-                    if self.selected_project.as_deref() == Some(p.as_str()) {
+                    let was_selected = self.selected_project.as_deref() == Some(p.as_str());
+                    let next = self.config.remove_project(&p);
+                    if was_selected {
                         // Mesmo caminho da escolha normal: religa o host na nova pasta.
                         self.selected_project = None;
-                        match self.config.projects.first().cloned() {
+                        match next {
                             Some(next) => self.select_project(next),
                             None => self.persist_config(),
                         }

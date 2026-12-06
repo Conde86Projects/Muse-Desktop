@@ -176,7 +176,7 @@ mod win {
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
         SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        BLENDFUNCTION, DIB_RGB_COLORS,
+        BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -193,6 +193,25 @@ mod win {
 
     unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         DefWindowProcW(h, m, w, l)
+    }
+
+    /// Bitmap BGRA de cima para baixo `w` x `h`; devolve o bitmap e o ponteiro dos pixels.
+    unsafe fn make_dib(dc: HDC, w: i32, h: i32) -> Option<(HBITMAP, *mut u8)> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        (!bits.is_null()).then_some((bitmap, bits as *mut u8))
     }
 
     pub fn run(visible: Arc<AtomicBool>, click_file: std::path::PathBuf) {
@@ -248,27 +267,10 @@ mod win {
             // Bitmap BGRA com alfa premultiplicado: o degrade e desenhado uma vez so.
             let screen_dc = GetDC(None);
             let mem_dc = CreateCompatibleDC(Some(screen_dc));
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // de cima para baixo
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let Ok(bitmap) = CreateDIBSection(Some(screen_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-            else {
+            let Some((bitmap, bits)) = make_dib(screen_dc, w, h) else {
                 return false;
             };
-            if bits.is_null() {
-                return false;
-            }
-            let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+            let pixels = std::slice::from_raw_parts_mut(bits, (w * h * 4) as usize);
             let (wu, hu) = (w as u32, h as u32);
             for y in 0..hu {
                 for x in 0..wu {
@@ -302,31 +304,13 @@ mod win {
             ) else {
                 return false;
             };
-            let pinfo = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: ps,
-                    biHeight: -ps,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut pbits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let Ok(pbitmap) =
-                CreateDIBSection(Some(screen_dc), &pinfo, DIB_RGB_COLORS, &mut pbits, None, 0)
-            else {
+            let Some((pbitmap, pbits)) = make_dib(screen_dc, ps, ps) else {
                 return false;
             };
-            if pbits.is_null() {
-                return false;
-            }
             let pmem_dc = CreateCompatibleDC(Some(screen_dc));
             let old_pbitmap = SelectObject(pmem_dc, pbitmap.into());
             let pframe =
-                std::slice::from_raw_parts_mut(pbits as *mut u8, super::POINTER_SIZE * super::POINTER_SIZE * 4);
+                std::slice::from_raw_parts_mut(pbits, super::POINTER_SIZE * super::POINTER_SIZE * 4);
             let arrow = super::render_arrow();
             // Estado do ponteiro: clique atual, de onde ele veio e quando comecou.
             let mut last_stamp: u128 = 0;
@@ -350,8 +334,12 @@ mod win {
                 }
                 // Clique novo no arquivo do servidor de tela? Recente e diferente do ultimo visto
                 // (vale coordenada nova com o mesmo carimbo: dois cliques no mesmo milissegundo).
-                if let Some((x, y, at)) = std::fs::read_to_string(click_file)
-                    .ok()
+                // Parado (borda apagada e sem ponteiro na tela) nao ha o que ler: o servidor so
+                // clica com a borda acesa, e o clique fica no arquivo por 2 s.
+                let busy = visible.load(Ordering::Relaxed) || pointer_shown;
+                if let Some((x, y, at)) = busy
+                    .then(|| std::fs::read_to_string(click_file).ok())
+                    .flatten()
                     .and_then(|c| crate::mcp::screen_server::parse_click(&c))
                 {
                     let age = crate::mcp::screen_server::now_unix_ms().saturating_sub(at);
@@ -459,7 +447,8 @@ mod win {
                         break;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(16));
+                let idle = !shown && !pointer_shown && !visible.load(Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(if idle { 100 } else { 16 }));
             }
             // Desmonta sem vazar handles GDI/janelas: a proxima volta do `run` recria.
             let _ = ShowWindow(hwnd, SW_HIDE);
