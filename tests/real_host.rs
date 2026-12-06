@@ -17,9 +17,7 @@ use muse_cowork_rs::protocol::muse_rpc::{MuseHost, SandboxMode};
 use serde_json::json;
 
 fn muse_bin() -> String {
-    std::env::var("MUSE_BIN").unwrap_or_else(|_| {
-        "muse".to_string()
-    })
+    std::env::var("MUSE_BIN").unwrap_or_else(|_| "muse".to_string())
 }
 
 #[tokio::test]
@@ -31,7 +29,10 @@ async fn real_host_handshake_models_and_session() {
     let host = MuseHost::spawn(&muse_bin(), &workspace, SandboxMode::Workspace)
         .await
         .expect("spawn + handshake com o muse real");
-    println!("host: {} {} (schema {})", host.info.server_name, host.info.server_version, host.info.schema_version);
+    println!(
+        "host: {} {} (schema {})",
+        host.info.server_name, host.info.server_version, host.info.schema_version
+    );
     assert_eq!(host.info.server_name, "muse");
     assert!(host.is_alive());
 
@@ -50,7 +51,10 @@ async fn real_host_handshake_models_and_session() {
         .await
         .expect("model/list");
     println!("model/list: {models}");
-    assert!(models.get("models").is_some(), "resposta sem `models`: {models}");
+    assert!(
+        models.get("models").is_some(),
+        "resposta sem `models`: {models}"
+    );
 
     for mode in ["ask", "workspace", "yolo"] {
         host.set_approval_mode(&session.session_id, mode)

@@ -411,7 +411,6 @@ impl MuseClient {
         }
     }
 
-
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow()
     }
@@ -422,7 +421,10 @@ impl MuseClient {
             if q.len() >= STDERR_TAIL_LIMIT {
                 q.pop_front();
             }
-            q.push_back(format!("[stdout nao-JSON] {}", line.chars().take(200).collect::<String>()));
+            q.push_back(format!(
+                "[stdout nao-JSON] {}",
+                line.chars().take(200).collect::<String>()
+            ));
         }
     }
 
@@ -467,10 +469,7 @@ impl MuseClient {
         let key = id.to_string();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(key.clone(), tx);
-        if let Err(e) = self
-            .write_line(encode_request(id, method, params))
-            .await
-        {
+        if let Err(e) = self.write_line(encode_request(id, method, params)).await {
             self.remove_pending(&key).await;
             return Err(format!("host write failed for {method}: {e}"));
         }
@@ -554,7 +553,10 @@ fn format_handshake_error(err: &str, stderr_tail: &[String]) -> String {
     if stderr_tail.is_empty() {
         err.to_string()
     } else {
-        format!("{err}\nstderr (ultimas linhas):\n{}", stderr_tail.join("\n"))
+        format!(
+            "{err}\nstderr (ultimas linhas):\n{}",
+            stderr_tail.join("\n")
+        )
     }
 }
 
@@ -682,7 +684,8 @@ impl EventBuffer {
     }
 
     pub fn turn_started(&mut self, session: &str, turn_id: &str) {
-        self.active_turns.insert(session.to_string(), turn_id.to_string());
+        self.active_turns
+            .insert(session.to_string(), turn_id.to_string());
     }
 
     /// Fim de turno. Um terminal atrasado de outro turno nao apaga o turno atual.
@@ -696,7 +699,12 @@ impl EventBuffer {
         self.active_turns.get(session).cloned()
     }
 
-    pub fn push(&mut self, session_id: impl Into<String>, kind: impl Into<String>, event: UiEvent) -> u64 {
+    pub fn push(
+        &mut self,
+        session_id: impl Into<String>,
+        kind: impl Into<String>,
+        event: UiEvent,
+    ) -> u64 {
         self.head = self.head.saturating_add(1);
         let seq = self.head;
         if self.events.len() >= self.capacity {
@@ -802,7 +810,10 @@ pub fn find_launcher(name: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Opt
     if p.components().count() > 1 {
         return None;
     }
-    let ext = p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
     if ext.as_deref().is_some_and(|e| e != "exe") {
         return None;
     }
@@ -1092,7 +1103,10 @@ impl MuseHost {
         Ok(session)
     }
 
-    pub async fn list_sessions(&self, cursor: Option<&str>) -> Result<(Vec<SessionInfo>, Option<String>), String> {
+    pub async fn list_sessions(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<SessionInfo>, Option<String>), String> {
         let mut params = json!({"limit": 200});
         if let Some(c) = cursor.filter(|c| !c.trim().is_empty()) {
             params["cursor"] = json!(c);
@@ -1119,7 +1133,11 @@ impl MuseHost {
         Ok((sessions, next_cursor))
     }
 
-    pub async fn read_session(&self, session_id: &str, exclude_items: bool) -> Result<Value, String> {
+    pub async fn read_session(
+        &self,
+        session_id: &str,
+        exclude_items: bool,
+    ) -> Result<Value, String> {
         let session_id = require_non_empty(session_id, "sessionId")?;
         self.client
             .request(
@@ -1211,7 +1229,12 @@ impl MuseHost {
         let tid = turn_id
             .filter(|t| !t.trim().is_empty())
             .map(str::to_string)
-            .or_else(|| self.events.lock().ok().and_then(|b| b.active_turn(session_id)))
+            .or_else(|| {
+                self.events
+                    .lock()
+                    .ok()
+                    .and_then(|b| b.active_turn(session_id))
+            })
             .ok_or_else(|| "turno ainda iniciando: aguarde o turn/started".to_string())?;
         params["turnId"] = json!(tid);
         self.client.request("turn/interrupt", params).await
@@ -1232,12 +1255,11 @@ impl MuseHost {
                 .map_err(|e| format!("approvals lock: {e}"))?;
             let pending = guard
                 .get(&(session_id.to_string(), approval_id.to_string()))
-                .ok_or_else(|| format!("approval desconhecido ou de outra sessao: {approval_id}"))?;
-            if pending.session_id != session_id {
-                return Err(format!(
-                    "approval {approval_id} pertence a outra sessao"
-                ));
-            }
+                .ok_or_else(|| {
+                    format!("approval desconhecido ou de outra sessao: {approval_id}")
+                })?;
+            // Sem checagem de `pending.session_id` aqui: a chave do mapa ja inclui
+            // `session_id`, entao o registro encontrado sempre pertence a esta sessao.
             decision_requirement(pinned_requirement_id, &pending.requirement_id)
         };
 
@@ -1249,7 +1271,11 @@ impl MuseHost {
             "requirementId": requirement_id,
         });
 
-        let res = match self.client.request("approval/decide", payload.clone()).await {
+        let res = match self
+            .client
+            .request("approval/decide", payload.clone())
+            .await
+        {
             Err(error) if error.ends_with("[retryable=true]") => {
                 match self.client.request("approval/decide", payload).await {
                     Err(again) if again.starts_with("MSP error -32051") => {
@@ -1299,26 +1325,12 @@ impl MuseHost {
         offset_bytes: Option<u64>,
         length_bytes: Option<u64>,
     ) -> Result<Value, String> {
-        let params = read_item_output_params(
-            session_id,
-            item_id,
-            output_ref,
-            offset_bytes,
-            length_bytes,
-        )?;
+        let params =
+            read_item_output_params(session_id, item_id, output_ref, offset_bytes, length_bytes)?;
         self.client.request("item/readOutput", params).await
     }
 
-
     // Metodos finos opcionais do protocolo MSP
-
-
-
-
-
-
-
-
 
     /// Registra manualmente um approval pendente (util em testes).
     #[cfg(test)]
@@ -1636,10 +1648,10 @@ fn handle_notification(
                 .and_then(Value::as_str)
                 .map(str::to_string);
 
-            let prev_tool = approvals
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&(session.clone(), approval_id.clone())).map(|p| p.tool_name.clone()));
+            let prev_tool = approvals.lock().ok().and_then(|m| {
+                m.get(&(session.clone(), approval_id.clone()))
+                    .map(|p| p.tool_name.clone())
+            });
             let tool_name = incoming_tool
                 .or(prev_tool)
                 .unwrap_or_else(|| "tool".to_string());
@@ -1673,7 +1685,10 @@ fn handle_notification(
                             Some(ApprovalChoice {
                                 choice_id,
                                 label,
-                                decision: c.get("decision").and_then(Value::as_str).map(str::to_string),
+                                decision: c
+                                    .get("decision")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
                                 scope: c.get("scope").and_then(Value::as_str).map(str::to_string),
                             })
                         })
@@ -1757,7 +1772,10 @@ fn handle_notification(
                                     opts.iter()
                                         .filter_map(|o| {
                                             Some(UserInputOption {
-                                                label: o.get("label").and_then(Value::as_str)?.to_string(),
+                                                label: o
+                                                    .get("label")
+                                                    .and_then(Value::as_str)?
+                                                    .to_string(),
                                                 description: o
                                                     .get("description")
                                                     .and_then(Value::as_str)
@@ -1854,7 +1872,11 @@ fn is_tool_kind(kind: &str) -> bool {
 fn extract_approval_summary(params: &Value) -> String {
     let subject = params.get("subject");
     let raw = subject
-        .and_then(|s| s.get("command").or_else(|| s.get("summary")).or_else(|| s.get("description")))
+        .and_then(|s| {
+            s.get("command")
+                .or_else(|| s.get("summary"))
+                .or_else(|| s.get("description"))
+        })
         .and_then(Value::as_str)
         .or_else(|| params.get("summary").and_then(Value::as_str))
         .or_else(|| params.get("description").and_then(Value::as_str));
@@ -1878,11 +1900,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("muse.cmd"), "").unwrap();
         // So ha .cmd: "muse" e "muse.exe" caem nele (era o erro "program not found").
-        assert_eq!(find_launcher("muse", [dir.clone()]), Some(dir.join("muse.cmd")));
-        assert_eq!(find_launcher("muse.exe", [dir.clone()]), Some(dir.join("muse.cmd")));
+        assert_eq!(
+            find_launcher("muse", [dir.clone()]),
+            Some(dir.join("muse.cmd"))
+        );
+        assert_eq!(
+            find_launcher("muse.exe", [dir.clone()]),
+            Some(dir.join("muse.cmd"))
+        );
         // Com .exe presente, ele vence.
         std::fs::write(dir.join("muse.exe"), "").unwrap();
-        assert_eq!(find_launcher("muse", [dir.clone()]), Some(dir.join("muse.exe")));
+        assert_eq!(
+            find_launcher("muse", [dir.clone()]),
+            Some(dir.join("muse.exe"))
+        );
         // Caminho ou extensao explicita: nao mexe.
         assert_eq!(find_launcher("C:\\x\\muse.exe", [dir.clone()]), None);
         assert_eq!(find_launcher("muse.ps1", [dir.clone()]), None);
@@ -1891,8 +1922,9 @@ mod tests {
     }
     #[test]
     fn turn_input_parts_has_text_then_images_capped() {
-        let imgs: Vec<(String, String)> =
-            (0..10).map(|i| ("image/png".to_string(), format!("AQID{i}"))).collect();
+        let imgs: Vec<(String, String)> = (0..10)
+            .map(|i| ("image/png".to_string(), format!("AQID{i}")))
+            .collect();
         let parts = turn_input_parts("oi", &imgs);
         let arr = parts.as_array().unwrap();
         assert_eq!(arr[0]["type"], "text");
@@ -1983,9 +2015,23 @@ mod tests {
         assert_eq!(ok["lengthBytes"], MAX_OUTPUT_LENGTH_BYTES);
 
         assert!(read_item_output_params("", "i1", "ref", None, None).is_err());
-        assert!(read_item_output_params("s1", "i1", "ref", Some(MAX_OUTPUT_OFFSET_BYTES + 1), None).is_err());
+        assert!(read_item_output_params(
+            "s1",
+            "i1",
+            "ref",
+            Some(MAX_OUTPUT_OFFSET_BYTES + 1),
+            None
+        )
+        .is_err());
         assert!(read_item_output_params("s1", "i1", "ref", Some(0), Some(0)).is_err());
-        assert!(read_item_output_params("s1", "i1", "ref", Some(0), Some(MAX_OUTPUT_LENGTH_BYTES + 1)).is_err());
+        assert!(read_item_output_params(
+            "s1",
+            "i1",
+            "ref",
+            Some(0),
+            Some(MAX_OUTPUT_LENGTH_BYTES + 1)
+        )
+        .is_err());
         let long_ref = "a".repeat(MAX_OUTPUT_REF_CHARS + 1);
         assert!(read_item_output_params("s1", "i1", &long_ref, None, None).is_err());
     }
@@ -2138,14 +2184,12 @@ mod tests {
             .contains("unknown/method"));
     }
 
-    async fn build_connected_test_host() -> (
-        MuseHost,
-        mpsc::UnboundedReceiver<Vec<u8>>,
-        Arc<MuseClient>,
-    ) {
+    async fn build_connected_test_host(
+    ) -> (MuseHost, mpsc::UnboundedReceiver<Vec<u8>>, Arc<MuseClient>) {
         let (client, mut writes, notify_rx, _killed) = make_test_client();
         let c = client.clone();
-        let host_fut = tokio::spawn(async move { MuseHost::from_client_for_test(c, notify_rx).await });
+        let host_fut =
+            tokio::spawn(async move { MuseHost::from_client_for_test(c, notify_rx).await });
         let init = next_frame(&mut writes).await;
         assert_eq!(init["method"], "initialize");
         client
@@ -2194,9 +2238,8 @@ mod tests {
     #[tokio::test]
     async fn start_session_retries_without_approval_mode_on_ceiling() {
         let (host, mut writes, client) = build_connected_test_host().await;
-        let start_task = tokio::spawn(async move {
-            host.start_session("/tmp/ws", Some("yolo"), None).await
-        });
+        let start_task =
+            tokio::spawn(async move { host.start_session("/tmp/ws", Some("yolo"), None).await });
 
         let first = next_frame(&mut writes).await;
         assert_eq!(first["method"], "session/start");
@@ -2247,9 +2290,10 @@ mod tests {
         let host = Arc::new(host);
         {
             let h = host.clone();
-            let t = tokio::spawn(async move {
-                h.approve("s1", "a1", "allow", Some(json!("req-1"))).await
-            });
+            let t =
+                tokio::spawn(
+                    async move { h.approve("s1", "a1", "allow", Some(json!("req-1"))).await },
+                );
             let f = next_frame(&mut writes).await;
             assert_eq!(f["params"]["requirementId"], "req-1");
             client
@@ -2266,9 +2310,7 @@ mod tests {
         // Retry em [retryable=true] e -32051 na repeticao vira terminal=true
         {
             let h = host.clone();
-            let t = tokio::spawn(async move {
-                h.approve("s1", "a1", "allow", None).await
-            });
+            let t = tokio::spawn(async move { h.approve("s1", "a1", "allow", None).await });
             let f1 = next_frame(&mut writes).await;
             assert_eq!(f1["params"]["requirementId"], "req-2");
             client
@@ -2356,7 +2398,10 @@ mod tests {
                 delta: "d6".to_string(),
             },
         );
-        assert!(poller.drain_with(|_| Err("falha simulada".to_string())).await.is_err());
+        assert!(poller
+            .drain_with(|_| Err("falha simulada".to_string()))
+            .await
+            .is_err());
         assert_eq!(poller.cursor().await, Some(5));
         let ok = poller.drain_with(|_| Ok(())).await.unwrap();
         assert_eq!(ok.events.len(), 1);
@@ -2400,18 +2445,27 @@ mod tests {
         let frame = next_frame(&mut writes).await;
         assert_eq!(frame["method"], "turn/interrupt");
         assert_eq!(frame["params"]["turnId"], "t1");
-        client.ingest(json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
+        client
+            .ingest(json!({"jsonrpc":"2.0","id":frame["id"],"result":{}}))
+            .await;
         task.await.unwrap().unwrap();
         // terminal de OUTRO turno nao apaga o atual
         host.events.lock().unwrap().turn_ended("s1", Some("velho"));
-        assert_eq!(host.events.lock().unwrap().active_turn("s1").as_deref(), Some("t1"));
+        assert_eq!(
+            host.events.lock().unwrap().active_turn("s1").as_deref(),
+            Some("t1")
+        );
         host.events.lock().unwrap().turn_ended("s1", Some("t1"));
         assert!(host.events.lock().unwrap().active_turn("s1").is_none());
     }
 
     #[test]
     fn every_sandbox_mode_trusts_the_workspace_so_mcp_servers_start() {
-        for mode in [SandboxMode::Workspace, SandboxMode::Network, SandboxMode::Elevated] {
+        for mode in [
+            SandboxMode::Workspace,
+            SandboxMode::Network,
+            SandboxMode::Elevated,
+        ] {
             assert!(mode.serve_args().contains(&"--trust-workspace"), "{mode:?}");
         }
     }
