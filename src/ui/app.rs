@@ -2219,16 +2219,6 @@ impl MuseCoworkApp {
                     {
                         self.skills_open = true;
                     }
-                    if ui
-                        .add_enabled(
-                            !self.picking_project,
-                            secondary_button("Abrir projeto…")
-                                .min_size(egui::vec2(ui.available_width(), 36.0)),
-                        )
-                        .clicked()
-                    {
-                        self.pick_project();
-                    }
                     ui.add_space(4.0);
                     ui.separator();
 
@@ -2260,10 +2250,13 @@ impl MuseCoworkApp {
         if self.config.projects.is_empty() {
             ui.label(egui::RichText::new("Nenhum projeto ainda.").color(text_muted()));
             if ui
-                .add(secondary_button("Adicionar projeto").min_size(egui::vec2(width, 36.0)))
+                .add_enabled(
+                    !self.picking_project,
+                    secondary_button("Abrir projeto…").min_size(egui::vec2(width, 36.0)),
+                )
                 .clicked()
             {
-                self.settings_open = true;
+                self.pick_project();
             }
         } else {
             let selected_text = self
@@ -2273,20 +2266,30 @@ impl MuseCoworkApp {
                 .unwrap_or_else(|| "Escolher projeto".to_string());
             let mut remember_project = false;
             ui.label(egui::RichText::new("Projeto").small().color(text_muted()));
-            egui::ComboBox::from_id_salt("project_combo")
-                .selected_text(selected_text)
-                .width(width - 8.0)
-                .show_ui(ui, |ui| {
-                    for proj in self.config.projects.clone() {
-                        let sel = self.selected_project.as_deref() == Some(proj.as_str());
-                        if ui.selectable_label(sel, project_name(&proj)).clicked() {
-                            self.config.last_project = Some(proj.clone());
-                            self.selected_project = Some(proj);
-                            self.auto_connect = true;
-                            remember_project = true;
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("project_combo")
+                    .selected_text(selected_text)
+                    .width(width - 8.0 - 44.0)
+                    .show_ui(ui, |ui| {
+                        for proj in self.config.projects.clone() {
+                            let sel = self.selected_project.as_deref() == Some(proj.as_str());
+                            if ui.selectable_label(sel, project_name(&proj)).clicked() {
+                                self.config.last_project = Some(proj.clone());
+                                self.selected_project = Some(proj);
+                                self.auto_connect = true;
+                                remember_project = true;
+                            }
                         }
-                    }
-                });
+                    });
+                // Abrir outra pasta como projeto: ao lado do seletor, onde se escolhe o projeto.
+                if ui
+                    .add_enabled(!self.picking_project, secondary_button("+").min_size(egui::vec2(36.0, 36.0)))
+                    .on_hover_text("Abrir projeto…")
+                    .clicked()
+                {
+                    self.pick_project();
+                }
+            });
             if remember_project {
                 self.persist_config();
             }
@@ -2342,8 +2345,10 @@ impl MuseCoworkApp {
         }
         let sessions = &self.sessions;
         let query = self.session_filter.trim().to_lowercase();
-        let groups = group_sessions(sessions, &query);
+        let mut groups = group_sessions(sessions, &query);
         let selected_name = self.selected_project.as_deref().map(project_name);
+        // O projeto escolhido vai para o topo (a ordem estavel mantem a recencia entre os outros).
+        groups.sort_by_key(|g| selected_name.as_deref() != Some(g.name.as_str()));
         let active = self.active_session_id.clone();
         let mut open_session: Option<String> = None;
         let mut switch_project: Option<String> = None;
@@ -2362,9 +2367,16 @@ impl MuseCoworkApp {
                 // Abre o projeto escolhido (ou o primeiro); numa busca tudo abre para mostrar os achados.
                 let open_by_default = selected_name.as_deref() == Some(g.name.as_str())
                     || (i == 0 && !groups.iter().any(|x| selected_name.as_deref() == Some(x.name.as_str())));
-                let header = egui::CollapsingHeader::new(
-                    egui::RichText::new(format!("{}  {}", g.name, g.sessions.len())).strong().small(),
-                )
+                let is_selected = selected_name.as_deref() == Some(g.name.as_str());
+                let title = if is_selected {
+                    egui::RichText::new(format!("● {}  {}", g.name, g.sessions.len()))
+                        .strong()
+                        .small()
+                        .color(accent_link())
+                } else {
+                    egui::RichText::new(format!("{}  {}", g.name, g.sessions.len())).strong().small()
+                };
+                let header = egui::CollapsingHeader::new(title)
                 .id_salt(("project_group", g.name.as_str()))
                 .default_open(open_by_default)
                 .open(if query.is_empty() { None } else { Some(true) })
@@ -2537,11 +2549,21 @@ impl MuseCoworkApp {
                 let active_sid = self.active_session_id.clone();
                 let available_h = (ui.available_height() - 130.0).max(120.0);
 
-                // Com sessao a area ocupa a altura toda e o campo de mensagem fica embaixo; so a
-                // tela de boas-vindas (sem sessao) encolhe para o campo ficar no meio.
+                // Com sessao a area ocupa a altura toda e o campo de mensagem fica embaixo; na tela de
+                // boas-vindas ela e mais baixa e o campo fica no meio. A altura muda aos poucos, para o
+                // campo deslizar em vez de pular quando a sessao abre ou fecha.
+                let home_h = ((available_h * 0.28).max(24.0) + 200.0).min(available_h);
+                let slide = ui.ctx().animate_bool_with_time_and_easing(
+                    egui::Id::new("composer_slide"),
+                    active_sid.is_some(),
+                    0.4,
+                    egui::emath::easing::cubic_out,
+                );
+                let area_h = home_h + (available_h - home_h) * slide;
                 egui::ScrollArea::vertical()
-                    .max_height(available_h)
-                    .auto_shrink([true, active_sid.is_none()])
+                    .max_height(area_h)
+                    .min_scrolled_height(area_h)
+                    .auto_shrink([true, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         if let Some(sid) = active_sid.as_deref() {
@@ -3343,59 +3365,35 @@ fn round_action_button(
     resp
 }
 
-/// Clipe de papel desenhado a mao (pontos) para o botao Anexar,
-/// sem depender de glifos da fonte.
+/// Clipe de papel de ferro (o classico, de arame dobrado em tres voltas) desenhado em pontos,
+/// sem depender de glifos da fonte. Um unico fio: tres "U" encaixados, inclinado como nos icones de anexo.
 fn paint_paperclip(painter: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
-    let hw = 5.2_f32;
-    let (top, bottom) = (c.y - 6.7, c.y + 6.7);
-    let r = 5.2_f32;
-    // Cada fio e uma polilinha; os pontos sao adensados para o traco ficar continuo.
-    let mut wires: Vec<Vec<egui::Pos2>> = Vec::new();
-    let mut outline = Vec::new();
-    let corners = [
-        (c.x + hw - r, top + r, 270.0_f32, 360.0_f32),
-        (c.x + hw - r, bottom - r, 0.0_f32, 90.0_f32),
-        (c.x - hw + r, bottom - r, 90.0_f32, 180.0_f32),
-        (c.x - hw + r, top + r, 180.0_f32, 270.0_f32),
-    ];
-    for (cx, cy, a0, a1) in corners {
-        for i in 0..=10 {
-            let a = (a0 + (a1 - a0) * i as f32 / 10.0).to_radians();
-            outline.push(egui::pos2(cx + r * a.cos(), cy + r * a.sin()));
+    // Meia volta de raio `r` em torno de `(cx, cy)`, de `from` ate `to` graus (y para baixo).
+    fn arc(path: &mut Vec<(f32, f32)>, cx: f32, cy: f32, r: f32, from: f32, to: f32) {
+        for i in 0..=12 {
+            let a = (from + (to - from) * i as f32 / 12.0).to_radians();
+            path.push((cx + r * a.cos(), cy + r * a.sin()));
         }
     }
-    wires.push(outline);
-    wires.push(vec![
-        egui::pos2(c.x, top + 3.4),
-        egui::pos2(c.x, bottom - 2.3),
-    ]);
-    let mut hook = Vec::new();
-    for i in 0..=8 {
-        let a = (0.0_f32 + 180.0 * i as f32 / 8.0).to_radians();
-        hook.push(egui::pos2(c.x - 2.5 + 2.5 * a.cos(), bottom - 2.3 + 2.5 * a.sin()));
-    }
-    wires.push(hook);
-    for wire in wires {
-        let mut prev: Option<egui::Pos2> = None;
-        for &p in &wire {
-            if let Some(a) = prev {
-                let dist = a.distance(p);
-                let n = (dist / 1.0).ceil() as usize;
-                for i in 0..n {
-                    let t = i as f32 / n as f32;
-                    painter.circle_filled(
-                        egui::pos2(a.x + (p.x - a.x) * t, a.y + (p.y - a.y) * t),
-                        1.1,
-                        color,
-                    );
-                }
-            }
-            prev = Some(p);
-        }
-        if let Some(last) = wire.last() {
-            painter.circle_filled(*last, 1.1, color);
-        }
-    }
+    // Quatro hastes verticais em x = 1, -1, 3, -3, ligadas por tres curvas.
+    let mut path: Vec<(f32, f32)> = vec![(1.0, 3.5), (1.0, -5.0)];
+    arc(&mut path, 0.0, -5.0, 1.0, 0.0, -180.0); // capa de cima, menor
+    path.push((-1.0, 5.5));
+    arc(&mut path, 1.0, 5.5, 2.0, 180.0, 0.0); // capa de baixo
+    path.push((3.0, -6.0));
+    arc(&mut path, 0.0, -6.0, 3.0, 0.0, -180.0); // capa de cima, maior
+    path.push((-3.0, 2.0));
+    // Inclinado 40 graus, centrado no ponto.
+    let (sin, cos) = (-40.0_f32).to_radians().sin_cos();
+    let points: Vec<egui::Pos2> = path
+        .iter()
+        .map(|&(x, y)| {
+            // Escala 1,3: o clipe lido a 38 px fica pequeno demais com o tamanho do arame.
+            let (x, y) = (x * 1.3, (y + 0.5) * 1.3);
+            egui::pos2(c.x + x * cos - y * sin, c.y + x * sin + y * cos)
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, egui::Stroke::new(1.6_f32, color)));
 }
 
 /// Nomes para o usuario; os valores do protocolo (ask/workspace/yolo) ficam por baixo.
@@ -3573,6 +3571,8 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
         style.spacing.window_margin = egui::Margin::same(16);
         style.spacing.menu_margin = egui::Margin::same(8);
         style.spacing.indent = 16.0;
+        // Transicoes mais calmas (abrir grupos, hover): o padrao do egui e 1/12 s, que parece seco.
+        style.animation_time = 0.18;
     });
 }
 #[cfg(test)]
