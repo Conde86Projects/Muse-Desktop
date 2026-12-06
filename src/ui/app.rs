@@ -188,6 +188,12 @@ pub fn truncate_summary(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Titulo da linha na barra lateral: so a primeira linha, no maximo 50 caracteres (o host usa o prompt inteiro).
+fn session_row_label(title: &str, running: bool) -> String {
+    let short = truncate_summary(title.lines().next().unwrap_or(""), 50);
+    if running { format!("{short}  (em andamento)") } else { short }
+}
+
 fn is_denial(choice: &ApprovalChoice) -> bool {
     let text = format!("{} {}", choice.label, choice.decision.as_deref().unwrap_or("")).to_lowercase();
     ["reject", "deny", "negar", "recus"].iter().any(|w| text.contains(w))
@@ -2235,16 +2241,14 @@ impl MuseCoworkApp {
                 && self.host_workspace == self.selected_project
                 && connected;
             // Sem botao de conectar: o app conecta sozinho; falhas se resolvem em Configuracoes.
-            if same_workspace {
-                // Botao principal sempre cheio, como no app de referencia.
-                let btn = primary_button("+ Nova sessão")
-                    .min_size(egui::vec2(width, 36.0));
-                if ui.add(btn).clicked() {
-                    self.start_new_session();
-                }
-            } else if self.connecting {
+            // Botao principal sempre cheio; sem conexao fica desabilitado em vez de sumir.
+            let btn = primary_button("+ Nova sessão").min_size(egui::vec2(width, 36.0));
+            if ui.add_enabled(same_workspace, btn).clicked() {
+                self.start_new_session();
+            }
+            if !same_workspace && self.connecting {
                 ui.label(egui::RichText::new("Conectando ao Muse…").small().color(warn_amber()));
-            } else {
+            } else if !same_workspace {
                 ui.label(
                     egui::RichText::new("Sem conexão. Veja Configurações › Programa muse.")
                         .small()
@@ -2289,7 +2293,11 @@ impl MuseCoworkApp {
         let mut menu_action: Option<(SessionMenuAction, String)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if sessions.is_empty() {
-                ui.label(egui::RichText::new("Nenhuma sessão.").small().color(text_muted()));
+                ui.label(
+                    egui::RichText::new("Nenhuma sessão ainda. Crie a primeira em + Nova sessão.")
+                        .small()
+                        .color(text_muted()),
+                );
             } else if groups.is_empty() {
                 ui.label(egui::RichText::new("Nada encontrado.").small().color(text_muted()));
             }
@@ -2310,11 +2318,7 @@ impl MuseCoworkApp {
                         }
                         for s in list {
                             let is_active = active.as_deref() == Some(s.session_id.as_str());
-                            let label = if s.running {
-                                format!("{}  (em andamento)", s.title)
-                            } else {
-                                s.title.clone()
-                            };
+                            let label = session_row_label(&s.title, s.running);
                             let resp = ui.add_sized(
                                 [ui.available_width(), 30.0],
                                 egui::SelectableLabel::new(is_active, egui::RichText::new(label).small()),
@@ -2322,6 +2326,7 @@ impl MuseCoworkApp {
                             if resp.clicked() {
                                 open_session = Some(s.session_id.clone());
                             }
+                            let resp = resp.on_hover_text(&s.title);
                             resp.context_menu(|ui| {
                                 if ui.button("Duplicar sessão").clicked() {
                                     menu_action =
@@ -3942,6 +3947,16 @@ mod tests {
         assert!(!wt.exists());
         assert!(git(&["branch", "--list", &worktree_branch(name)]).trim().is_empty());
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn session_row_label_cuts_long_titles_to_one_line() {
+        let long = format!("{}
+segunda linha", "a".repeat(200));
+        let out = session_row_label(&long, false);
+        assert_eq!(out.chars().count(), 50);
+        assert!(out.ends_with("..."));
+        assert_eq!(session_row_label("curto", true), "curto  (em andamento)");
     }
 
     #[test]
