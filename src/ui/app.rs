@@ -672,7 +672,13 @@ fn parse_skills(res: &Value) -> Vec<SkillInfo> {
                             .to_string(),
                     })
                 })
-                .collect()
+                .collect::<Vec<_>>()
+        })
+        .map(|mut skills| {
+            // O host repete a mesma skill (mesmo nome, origem e descricao): mostra uma so vez.
+            let mut seen = std::collections::HashSet::new();
+            skills.retain(|k| seen.insert((k.name.clone(), k.source.clone(), k.description.clone())));
+            skills
         })
         .unwrap_or_default()
 }
@@ -2062,10 +2068,8 @@ impl MuseCoworkApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new("Muse Cowork Screen (Computer Use)").strong());
-                ui.horizontal(|ui| {
-                    ui.label("Transporte:");
-                    ui.monospace("stdio (este programa, --mcp-screen)");
-                });
+                ui.label("Controla a tela, o mouse e o teclado deste computador.")
+                    .on_hover_text("Transporte: stdio (este programa, --mcp-screen)");
                 ui.horizontal(|ui| {
                     ui.label("Nível:");
                     ui.label(self.config.computer_use_level.label_pt());
@@ -3560,9 +3564,10 @@ mod tests {
             {"displayName":"ask-matt","selector":"ask-matt","source":"user","description":"Um roteador de skills."},
             {"selector":"sem-display","source":"plugin"},
             {"source":"user"},
-            {"displayName":"  "}]});
+            {"displayName":"  "},
+            {"displayName":"ask-matt","source":"user","description":"Um roteador de skills."}]});
         let s = parse_skills(&res);
-        assert_eq!(s.len(), 2);
+        assert_eq!(s.len(), 2); // a repetida de ask-matt sai
         assert_eq!(s[0].name, "ask-matt");
         assert_eq!(s[0].source, "user");
         assert_eq!(s[1].name, "sem-display");
