@@ -2970,24 +2970,31 @@ fn approval_title(tool_name: &str) -> String {
         Some("mouse_click") => "clicar com o mouse",
         Some("type_text") => "digitar um texto",
         Some("key_press") => "apertar uma tecla",
+        Some("mouse_scroll") => "rolar a tela",
+        Some("mouse_drag") => "arrastar com o mouse",
+        Some("zoom") => "ampliar uma parte da tela",
+        Some("wait") => "esperar a tela assentar",
         _ => return format!("Aprovação necessária: {tool_name}"),
     };
     format!("O agente quer {action}")
 }
 
-/// Escolha para aprovar sozinho as ferramentas do nosso Computer Use: so quando o usuario ja
-/// confirmou "Observar e agir" (o nivel continua barrando o que nao for permitido). Cartao com
-/// erro ou com decisao em voo fica para o usuario: sem isso um erro repetiria o pedido sem parar.
+/// Escolha para aprovar sozinho as ferramentas do nosso Computer Use, so ate onde o nivel que o
+/// usuario escolheu permite: "Observar" aprova captura, ampliar e esperar, "Observar e agir" aprova todas
+/// (o servidor continua barrando a cada chamada o que o nivel nao permite). Prefere lembrar a
+/// escolha, para nao perguntar de novo a cada sessao. Cartao com erro ou com decisao em voo fica
+/// para o usuario: sem isso um erro repetiria o pedido sem parar.
 fn auto_approve_choice(card: &ApprovalCard, level: SafetyLevel) -> Option<String> {
-    if level != SafetyLevel::ObserveAndAct
-        || card.busy
-        || card.deciding
-        || card.error.is_some()
-        || !card.tool_name.starts_with("mcp__muse_cowork_screen__")
-    {
+    let tool = card.tool_name.strip_prefix("mcp__muse_cowork_screen__")?;
+    let allowed = match level {
+        SafetyLevel::Off => false,
+        SafetyLevel::ObserveOnly => matches!(tool, "take_screenshot" | "zoom" | "wait"),
+        SafetyLevel::ObserveAndAct => true,
+    };
+    if !allowed || card.busy || card.deciding || card.error.is_some() {
         return None;
     }
-    ["session", "once"].iter().find_map(|scope| {
+    ["localPersistent", "session", "once"].iter().find_map(|scope| {
         card.choices
             .iter()
             .find(|c| c.scope.as_deref() == Some(scope))
@@ -3314,9 +3321,15 @@ segunda"), "primeira");
         let all = vec![ch("o", "once"), ch("s", "session"), ch("a", "localPersistent")];
         let tool = "mcp__muse_cowork_screen__mouse_click";
         let act = SafetyLevel::ObserveAndAct;
-        assert_eq!(auto_approve_choice(&card(tool, all.clone()), act).as_deref(), Some("s"));
+        assert_eq!(auto_approve_choice(&card(tool, all.clone()), act).as_deref(), Some("a"));
+        assert_eq!(auto_approve_choice(&card(tool, all[..2].to_vec()), act).as_deref(), Some("s"));
         assert_eq!(auto_approve_choice(&card(tool, all[..1].to_vec()), act).as_deref(), Some("o"));
-        assert!(auto_approve_choice(&card(tool, all.clone()), SafetyLevel::ObserveOnly).is_none());
+        // Observar: so a captura de tela; agir continua com o usuario.
+        let observe = SafetyLevel::ObserveOnly;
+        assert!(auto_approve_choice(&card(tool, all.clone()), observe).is_none());
+        let shot = "mcp__muse_cowork_screen__take_screenshot";
+        assert!(auto_approve_choice(&card(shot, all.clone()), observe).is_some());
+        assert!(auto_approve_choice(&card(shot, all.clone()), SafetyLevel::Off).is_none());
         assert!(auto_approve_choice(&card("shell_exec", all.clone()), act).is_none());
         assert!(auto_approve_choice(&card("mcp__x_muse_cowork_screen__run", all.clone()), act).is_none());
         let mut failed = card(tool, all.clone());
