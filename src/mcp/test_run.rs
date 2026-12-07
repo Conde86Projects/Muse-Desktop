@@ -12,6 +12,9 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
+/// Teto de tentativas por passo: depois disso o agente deve parar e relatar.
+pub const MAX_ATTEMPTS: usize = 10;
+
 /// Pasta (dentro do diretorio dado) onde ficam as execucoes.
 pub const TESTS_DIR: &str = ".muse-tests";
 
@@ -159,10 +162,17 @@ impl TestRun {
             self.close_open(Status::NoResult, "passo seguinte comecou sem resultado", None)?;
         }
         let description = description.trim();
-        let same = self
-            .steps
-            .last()
-            .is_some_and(|s| s.description == description);
+        // Mesma descricao e nova tentativa so se a anterior nao passou: repetir um passo que deu
+        // certo (ex.: "clicar em Proximo" varias vezes) e outro passo, nao esconde o resultado dele.
+        let same = self.steps.last().is_some_and(|s| {
+            s.description == description
+                && s.attempts.last().is_some_and(|a| a.status != Status::Pass)
+        });
+        if same && self.steps.last().is_some_and(|s| s.attempts.len() >= MAX_ATTEMPTS) {
+            return Err(io::Error::other(format!(
+                "passo ja teve {MAX_ATTEMPTS} tentativas: encerre o teste e investigue o programa"
+            )));
+        }
         if !same {
             self.steps.push(Step {
                 description: description.to_string(),
@@ -337,20 +347,25 @@ impl TestRun {
             ));
         }
         for (i, s) in self.steps.iter().enumerate() {
-            md.push_str(&format!("\n## Passo {}: {}\n\nEsperado: {}\n", i + 1, s.description, s.expected));
+            md.push_str(&format!(
+                "\n## Passo {}: {}\n\nEsperado: {}\n",
+                i + 1,
+                cell(&s.description),
+                cell(&s.expected)
+            ));
             for (k, a) in s.attempts.iter().enumerate() {
                 md.push_str(&format!(
                     "\n### Tentativa {} - {} ({:.1} s)\n\nObservado: {}\n",
                     k + 1,
                     a.status.label(),
                     a.ms as f64 / 1000.0,
-                    if a.observed.is_empty() { "-" } else { &a.observed }
+                    if a.observed.is_empty() { "-".to_string() } else { cell(&a.observed) }
                 ));
                 for x in &a.actions {
                     md.push_str(&format!(
                         "- `{}` {} ({} ms){}\n",
-                        x.tool,
-                        x.summary,
+                        cell(&x.tool),
+                        cell(&x.summary),
                         x.ms,
                         x.error.as_ref().map_or(String::new(), |e| format!(" - ERRO: {}", cell(e)))
                     ));
@@ -396,6 +411,24 @@ mod tests {
         run.finish("fim").unwrap();
 
         assert_eq!(run.counts(), (1, 0, 1));
+        // Repetir um passo que PASSOU e um passo novo, nao outra tentativa dele.
+        let mut again = TestRun::create(&base, "repete").unwrap();
+        again.begin_step("proximo", "pagina 2", None).unwrap();
+        again.end_step(Status::Pass, "ok", None).unwrap();
+        assert_eq!(again.begin_step("proximo", "pagina 2", None).unwrap(), (2, 1));
+        // Tentativas tem teto.
+        let mut capped = TestRun::create(&base, "teto").unwrap();
+        for _ in 0..MAX_ATTEMPTS {
+            capped.begin_step("x", "y", None).unwrap();
+            capped.end_step(Status::Fail, "", None).unwrap();
+        }
+        assert!(capped.begin_step("x", "y", None).is_err());
+        // Texto livre nao cria titulo nem imagem falsos.
+        let mut md = TestRun::create(&base, "md").unwrap();
+        md.begin_step("a\n## falso", "b", None).unwrap();
+        md.end_step(Status::Pass, "x\n![i](http://e)", None).unwrap();
+        let text = std::fs::read_to_string(md.dir().join("report.md")).unwrap();
+        assert!(!text.contains("\n## falso"));
         let json: Value = serde_json::from_str(&std::fs::read_to_string(run.dir().join("report.json")).unwrap()).unwrap();
         assert_eq!(json["steps"][0]["attempts"].as_array().unwrap().len(), 2);
         assert_eq!(json["steps"][0]["attempts"][0]["status"], "fail");

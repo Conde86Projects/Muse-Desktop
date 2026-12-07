@@ -58,6 +58,15 @@ impl Default for AppConfig {
     }
 }
 
+/// Nivel de Computer Use ao abrir o app: "Observar e agir" nao volta sozinho (o agente passaria a
+/// controlar mouse e teclado sem o usuario ter confirmado de novo); Off e Observar voltam como estavam.
+pub(crate) fn startup_level(saved: SafetyLevel) -> SafetyLevel {
+    match saved {
+        SafetyLevel::ObserveAndAct => SafetyLevel::ObserveOnly,
+        other => other,
+    }
+}
+
 impl AppConfig {
     /// Tira o projeto da lista e esquece-o como ultimo projeto. Devolve o primeiro que sobrou e
     /// ainda existe no disco: o candidato a ficar escolhido no lugar dele.
@@ -397,13 +406,15 @@ mod tests {
     }
 
     #[test]
-    fn saved_act_level_comes_back_after_restart() {
+    fn saved_act_level_is_kept_in_the_file_but_the_app_starts_in_observe() {
         let dir = std::env::temp_dir().join(format!("muse-act-{}", uuid::Uuid::now_v7()));
         let path = dir.join("config.json");
         let cfg = AppConfig { computer_use_level: SafetyLevel::ObserveAndAct, ..Default::default() };
         save_config_to(&path, &cfg).unwrap();
         let (back, warning) = load_config_with_warning_from(&path);
         assert_eq!(back.computer_use_level, SafetyLevel::ObserveAndAct);
+        assert_eq!(startup_level(back.computer_use_level), SafetyLevel::ObserveOnly);
+        assert_eq!(startup_level(SafetyLevel::Off), SafetyLevel::Off);
         assert!(warning.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

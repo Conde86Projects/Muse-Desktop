@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 pub use super::config::{acquire_instance_lock, level_state_file_path, AppConfig};
 use super::config::{
     load_config_with_warning, remove_stale_level_files, save_config, spawn_level_heartbeat,
-    write_level_file,
+    startup_level, write_level_file,
 };
 use crate::mcp::screen_server::{activity_file_path, click_file_path, SafetyLevel};
 use crate::protocol::muse_rpc::{
@@ -182,7 +182,7 @@ pub struct MuseCoworkApp {
 
 impl MuseCoworkApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>) -> Self {
-        let (config, config_warning) = load_config_with_warning();
+        let (mut config, config_warning) = load_config_with_warning();
         install_system_font(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, config.dark_theme);
         let level_file = level_state_file_path();
@@ -196,7 +196,8 @@ impl MuseCoworkApp {
             level_file.clone(),
             agent_active.clone(),
         );
-        let act_confirmed = config.computer_use_level == SafetyLevel::ObserveAndAct;
+        // "Observar e agir" nunca volta sozinho depois de reabrir: o usuario liga de novo (e confirma).
+        config.computer_use_level = startup_level(config.computer_use_level);
         let selected_project = config
             .last_project
             .clone()
@@ -213,7 +214,7 @@ impl MuseCoworkApp {
             retries: 0,
             retry_at: None,
             connected_at: None,
-            act_confirmed_this_session: act_confirmed,
+            act_confirmed_this_session: false,
             pending_act_dialog: false,
             pending_yolo_dialog: false,
             settings_open: false,
@@ -1697,6 +1698,9 @@ impl MuseCoworkApp {
         if let Some(id) = hide_session {
             if !self.config.hidden_sessions.contains(&id) {
                 self.config.hidden_sessions.push(id.clone());
+                // Lista de ocultas nao cresce sem fim: guarda as 500 mais novas.
+                let extra = self.config.hidden_sessions.len().saturating_sub(500);
+                self.config.hidden_sessions.drain(..extra);
                 self.persist_config();
             }
             self.sessions.retain(|s| s.session_id != id);

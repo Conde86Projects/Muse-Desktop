@@ -527,7 +527,7 @@ impl InputDriver for EnigoInputDriver {
         // muito longos digitam mais rapido para nao travar o teste.
         // `keep_going` e conferido antes de cada tecla: se o usuario revogar
         // "Observar e agir" no meio, a digitacao para na tecla seguinte.
-        let delay_ms = if text.chars().count() > 300 { 5 } else { 30 };
+        let delay_ms = if text.chars().count() > 60 { 8 } else { 30 };
         let mut buf = [0u8; 4];
         let mut typed = 0usize;
         for ch in text.chars() {
@@ -824,12 +824,23 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         let Some(name) = args.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()) else {
             return tool_error("parametro obrigatorio 'name' (nome do teste) ausente");
         };
+        let cwd = match std::env::current_dir() {
+            Ok(d) => d,
+            Err(e) => return tool_error(&format!("sem pasta de trabalho: {e}")),
+        };
+        // So dentro da pasta de trabalho: o agente nao escolhe onde o servidor escreve.
         let base = match args.get("dir").and_then(Value::as_str) {
-            Some(d) => PathBuf::from(d),
-            None => match std::env::current_dir() {
-                Ok(d) => d,
-                Err(e) => return tool_error(&format!("sem pasta de trabalho: {e}")),
-            },
+            Some(d) => {
+                let inside = std::fs::canonicalize(d)
+                    .ok()
+                    .zip(std::fs::canonicalize(&cwd).ok())
+                    .is_some_and(|(want, root)| want.starts_with(root));
+                if !inside {
+                    return tool_error("'dir' precisa existir e ficar dentro da pasta de trabalho do servidor");
+                }
+                PathBuf::from(d)
+            }
+            None => cwd,
         };
         if let Some(old) = self.test_run.as_mut() {
             let _ = old.finish("encerrado porque outro teste comecou");
@@ -1053,7 +1064,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             "content": [{"type": "text", "text": format!("{kind} {button_str} em ({rx}, {ry})")}],
             "isError": false
         });
-        self.with_screenshot_after(done, args)
+        self.with_screenshot_after(done, args, 400)
     }
 
     /// Converte um ponto do espaco da ultima screenshot para a tela, ja somando a origem da janela.
@@ -1072,17 +1083,17 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         Ok((rx.saturating_add(origin.0), ry.saturating_add(origin.1)))
     }
 
-    /// Acoes devolvem, por padrao, uma nova screenshot depois de `settle_ms` (padrao 400): o agente ve o
+    /// Acoes devolvem, por padrao, uma nova screenshot depois de `settle_ms` (padrao 400; 200 em tecla): o agente ve o
     /// resultado sem pedir outra captura, e as coordenadas seguintes ja valem para a imagem mais nova.
     /// `screenshot_after: false` desliga. Falha na captura nao desfaz a acao: vira um aviso no texto.
-    fn with_screenshot_after(&mut self, mut result: Value, args: &Value) -> Value {
+    fn with_screenshot_after(&mut self, mut result: Value, args: &Value, default_settle: u64) -> Value {
         if !args.get("screenshot_after").and_then(Value::as_bool).unwrap_or(true) {
             return result;
         }
         let Some(target) = self.last_target else {
             return result;
         };
-        let settle = args.get("settle_ms").and_then(Value::as_u64).unwrap_or(400).min(MAX_WAIT_MS);
+        let settle = args.get("settle_ms").and_then(Value::as_u64).unwrap_or(default_settle).min(MAX_WAIT_MS);
         std::thread::sleep(std::time::Duration::from_millis(settle));
         let shot = self.shoot(target);
         if let (Some(list), Some(extra)) = (
@@ -1129,7 +1140,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             "content": [{"type": "text", "text": format!("rolagem de {amount} em ({x}, {y})")}],
             "isError": false
         });
-        self.with_screenshot_after(done, args)
+        self.with_screenshot_after(done, args, 400)
     }
 
     fn call_mouse_drag(&mut self, args: &Value) -> Value {
@@ -1153,7 +1164,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             "content": [{"type": "text", "text": format!("arrastado de ({x1}, {y1}) para ({x2}, {y2})")}],
             "isError": false
         });
-        self.with_screenshot_after(done, args)
+        self.with_screenshot_after(done, args, 400)
     }
 
     /// Espera a tela assentar (ate 10 s); nao mexe em nada.
@@ -1262,7 +1273,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             "content": [{"type": "text", "text": format!("tecla enviada: {key_str}")}],
             "isError": false
         });
-        self.with_screenshot_after(done, args)
+        self.with_screenshot_after(done, args, 200)
     }
 
     /// Loop principal stdio: le uma linha JSON-RPC por vez, escreve apenas frames no stdout.
@@ -1372,7 +1383,7 @@ fn tool_error(msg: &str) -> Value {
 fn after_props() -> Value {
     json!({
         "screenshot_after": {"type": "boolean", "default": true, "description": "devolve uma nova screenshot depois da acao (as proximas coordenadas valem para ela)"},
-        "settle_ms": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "default": 400, "description": "espera antes da nova screenshot, para a tela assentar"}
+        "settle_ms": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "default": 400, "description": "espera antes da nova screenshot, para a tela assentar (padrao 200 em key_press)"}
     })
 }
 
@@ -1485,7 +1496,7 @@ fn tool_definitions() -> Vec<Value> {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "minLength": 1},
-                "dir": {"type": "string", "description": "pasta onde criar .muse-tests (padrao: a pasta de trabalho do servidor)"}
+                "dir": {"type": "string", "description": "pasta (dentro da pasta de trabalho do servidor) onde criar .muse-tests; padrao: a propria pasta de trabalho"}
             },
             "required": ["name"],
             "additionalProperties": false
@@ -2090,8 +2101,16 @@ mod tests {
 
     #[test]
     fn screen_test_flow_records_steps_attempts_and_actions() {
-        let base = std::env::temp_dir().join(format!("muse-flow-{}", uuid::Uuid::now_v7()));
+        // O servidor so escreve dentro da pasta de trabalho: o teste roda dentro dela (target/).
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("muse-flow-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&base).unwrap();
+        // Fora da pasta de trabalho: recusado.
+        let outside = std::env::temp_dir();
+        let mut other = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        assert_eq!(call(&mut other, "test_start", json!({"name": "x", "dir": outside.to_str().unwrap()}))["result"]["isError"], true);
         let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
         // Sem teste aberto, passo e resultado sao recusados.
         assert_eq!(call(&mut srv, "test_step", json!({"description": "a", "expected": "b"}))["result"]["isError"], true);
