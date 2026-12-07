@@ -33,28 +33,50 @@ impl AgentOverlay {
 }
 
 // ---- Ponteiro do clique: desenho em software, sem depender de plataforma ----
+// So o overlay do Windows (mod win, #[cfg(windows)]) e os testes usam este
+// trecho; no Linux o build normal nao usa, por isso o allow(dead_code) fora
+// do Windows. No Windows nada muda.
 
 /// Lado (px) do quadrado do ponteiro; a ponta da seta fica no centro.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const POINTER_SIZE: usize = 128;
+#[cfg_attr(not(windows), allow(dead_code))]
 const CENTER: f32 = POINTER_SIZE as f32 / 2.0;
 /// Seta classica de cursor, em unidades de 1 px a escala 1, com a ponta em (0, 0).
-const ARROW: [(f32, f32); 7] =
-    [(0.0, 0.0), (0.0, 17.0), (4.5, 13.0), (7.5, 20.0), (10.0, 19.0), (7.0, 12.5), (13.0, 12.5)];
+#[cfg_attr(not(windows), allow(dead_code))]
+const ARROW: [(f32, f32); 7] = [
+    (0.0, 0.0),
+    (0.0, 17.0),
+    (4.5, 13.0),
+    (7.5, 20.0),
+    (10.0, 19.0),
+    (7.0, 12.5),
+    (13.0, 12.5),
+];
+#[cfg_attr(not(windows), allow(dead_code))]
 const ARROW_SCALE: f32 = 3.0;
 /// Tempo (s) do glide ate o novo ponto, do anel e total do ponteiro na tela.
+/// O ponteiro fica 3 s na tela depois do clique para dar tempo de ver onde
+/// o agente clicou, importante nos testes precisos do Molaris e do uStudio.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const GLIDE_S: f32 = 0.30;
+#[cfg_attr(not(windows), allow(dead_code))]
 const RING_S: f32 = 0.9;
-pub(crate) const TOTAL_S: f32 = 1.7;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const TOTAL_S: f32 = 3.0;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn arrow_points() -> [(f32, f32); 7] {
     ARROW.map(|(x, y)| (CENTER + x * ARROW_SCALE, CENTER + y * ARROW_SCALE))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn inside_polygon(p: (f32, f32), poly: &[(f32, f32)]) -> bool {
     let mut inside = false;
     let mut j = poly.len() - 1;
@@ -68,14 +90,20 @@ fn inside_polygon(p: (f32, f32), poly: &[(f32, f32)]) -> bool {
     inside
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn dist_to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let len2 = dx * dx + dy * dy;
-    let t = if len2 == 0.0 { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0) };
+    let t = if len2 == 0.0 {
+        0.0
+    } else {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+    };
     ((p.0 - (a.0 + t * dx)).powi(2) + (p.1 - (a.1 + t * dy)).powi(2)).sqrt()
 }
 
 /// Seta azul com contorno branco, BGRA com alfa premultiplicado (4x4 amostras por pixel).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn render_arrow() -> Vec<u8> {
     const FILL: [f32; 3] = [59.0, 130.0, 246.0]; // R G B
     const EDGE: f32 = 1.8; // espessura do contorno branco, em px
@@ -86,7 +114,10 @@ pub(crate) fn render_arrow() -> Vec<u8> {
             let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0, 0.0, 0.0);
             for sy in 0..4 {
                 for sx in 0..4 {
-                    let p = (x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0);
+                    let p = (
+                        x as f32 + (sx as f32 + 0.5) / 4.0,
+                        y as f32 + (sy as f32 + 0.5) / 4.0,
+                    );
                     let inside = inside_polygon(p, &poly);
                     let near_edge = (0..poly.len())
                         .any(|i| dist_to_segment(p, poly[i], poly[(i + 1) % poly.len()]) < EDGE);
@@ -109,6 +140,7 @@ pub(crate) fn render_arrow() -> Vec<u8> {
 }
 
 /// Quadro do anel que expande a partir da ponta, `t` segundos depois do clique. Premultiplicado BGRA.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn render_ring(buf: &mut [u8], t: f32) {
     buf.fill(0);
     if !(0.0..RING_S + 0.25).contains(&t) {
@@ -145,8 +177,14 @@ pub(crate) fn render_ring(buf: &mut [u8], t: f32) {
 }
 
 /// Poe a seta por cima do anel (ambos premultiplicados BGRA).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn compose_pointer(frame: &mut [u8], arrow: &[u8]) {
-    for (px, ar) in frame.chunks_exact_mut(4).zip(arrow.chunks_exact(4)) {
+    for (px, ar) in frame
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(arrow.as_chunks::<4>().0.iter())
+    {
         let inv = 255 - ar[3] as u32;
         for k in 0..4 {
             px[k] = (ar[k] as u32 + px[k] as u32 * inv / 255).min(255) as u8;
@@ -155,6 +193,7 @@ pub(crate) fn compose_pointer(frame: &mut [u8], arrow: &[u8]) {
 }
 
 /// Alfa (0-255) do degrade a `d` pixels da borda do monitor; some em `depth`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn gradient_alpha(d: u32, depth: u32, max: u8) -> u8 {
     if d >= depth {
         return 0;
@@ -170,19 +209,19 @@ mod win {
     use std::time::{Duration, Instant};
 
     use windows::core::w;
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+    use windows::Win32::Foundation::{
+        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+    };
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, GetDC, SelectObject,
-        AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-        DIB_RGB_COLORS,
+        CreateCompatibleDC, CreateDIBSection, GetDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, PeekMessageW,
         RegisterClassW, ShowWindow, TranslateMessage, UpdateLayeredWindow, MSG, PM_REMOVE,
-        SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP,
+        SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     /// Largura do degrade e opacidade maxima na borda (a "respiracao" mexe so no multiplicador).
@@ -200,7 +239,9 @@ mod win {
             if w <= 0 || h <= 0 {
                 return;
             }
-            let Ok(module) = GetModuleHandleW(None) else { return };
+            let Ok(module) = GetModuleHandleW(None) else {
+                return;
+            };
             let instance = HINSTANCE(module.0);
             let class = w!("MuseCoworkAgentOverlay");
             let wc = WNDCLASSW {
@@ -211,7 +252,11 @@ mod win {
             };
             RegisterClassW(&wc);
             let Ok(hwnd) = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE,
                 class,
                 w!("Muse usando a tela"),
                 WS_POPUP,
@@ -243,7 +288,8 @@ mod win {
                 ..Default::default()
             };
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let Ok(bitmap) = CreateDIBSection(Some(screen_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            let Ok(bitmap) =
+                CreateDIBSection(Some(screen_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
             else {
                 return;
             };
@@ -269,7 +315,11 @@ mod win {
             // Janela pequena do ponteiro do clique (segue o mesmo molde, tamanho fixo).
             let ps = super::POINTER_SIZE as i32;
             let Ok(pointer_hwnd) = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE,
                 class,
                 w!("Muse ponteiro"),
                 WS_POPUP,
@@ -307,8 +357,10 @@ mod win {
             }
             let pmem_dc = CreateCompatibleDC(Some(screen_dc));
             SelectObject(pmem_dc, pbitmap.into());
-            let pframe =
-                std::slice::from_raw_parts_mut(pbits as *mut u8, super::POINTER_SIZE * super::POINTER_SIZE * 4);
+            let pframe = std::slice::from_raw_parts_mut(
+                pbits as *mut u8,
+                super::POINTER_SIZE * super::POINTER_SIZE * 4,
+            );
             let arrow = super::render_arrow();
             // Estado do ponteiro: clique atual, de onde ele veio e quando comecou.
             let mut last_stamp: u128 = 0;
@@ -335,7 +387,8 @@ mod win {
                     if at != last_stamp && age < 2_000 {
                         last_stamp = at;
                         // So desliza se o ponteiro anterior ainda esta na tela.
-                        from = if began.is_some_and(|b| b.elapsed().as_secs_f32() < super::TOTAL_S) {
+                        from = if began.is_some_and(|b| b.elapsed().as_secs_f32() < super::TOTAL_S)
+                        {
                             Some(target)
                         } else {
                             None
@@ -369,7 +422,10 @@ mod win {
                             AlphaFormat: AC_SRC_ALPHA as u8,
                         };
                         let size = SIZE { cx: ps, cy: ps };
-                        let origin = POINT { x: px as i32 - ps / 2, y: py as i32 - ps / 2 };
+                        let origin = POINT {
+                            x: px as i32 - ps / 2,
+                            y: py as i32 - ps / 2,
+                        };
                         let src = POINT { x: 0, y: 0 };
                         let _ = UpdateLayeredWindow(
                             pointer_hwnd,
@@ -424,7 +480,9 @@ mod win {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                     shown = false;
                 }
-                std::thread::sleep(Duration::from_millis(16));
+                // Sem nada na tela, acorda 10x por segundo em vez de 60: o agente parado nao gasta CPU.
+                let idle = !shown && !pointer_shown && !visible.load(Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(if idle { 100 } else { 16 }));
             }
         }
     }
@@ -447,7 +505,13 @@ mod tests {
     #[test]
     fn ring_expands_then_vanishes_and_stays_inside_the_square() {
         let mut buf = vec![0u8; POINTER_SIZE * POINTER_SIZE * 4];
-        let alpha_sum = |b: &[u8]| b.chunks_exact(4).map(|p| p[3] as u32).sum::<u32>();
+        let alpha_sum = |b: &[u8]| {
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[3] as u32)
+                .sum::<u32>()
+        };
         render_ring(&mut buf, 0.05);
         assert!(alpha_sum(&buf) > 0);
         render_ring(&mut buf, 0.8);

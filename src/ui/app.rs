@@ -1,6 +1,6 @@
 //! Interface desktop nativa em `eframe`/`egui` para `muse-cowork-rs`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,684 +11,43 @@ use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-use crate::mcp::screen_server::{activity_file_path, click_file_path, SafetyLevel};
 pub use super::config::{acquire_instance_lock, level_state_file_path, AppConfig};
 use super::config::{
-    load_config, remove_stale_level_files, save_config, spawn_level_heartbeat, write_level_file,
+    load_config_with_warning, remove_stale_level_files, save_config, spawn_level_heartbeat,
+    startup_level, write_level_file,
+};
+use crate::mcp::screen_server::{activity_file_path, click_file_path, SafetyLevel};
+use crate::protocol::muse_rpc::{
+    MuseHost, PollResult, SandboxMode, SerializedPoller, SessionInfo, UiEvent,
+    MAX_OUTPUT_LENGTH_BYTES,
 };
 use crate::protocol::worktree;
-use crate::protocol::muse_rpc::{
-    ApprovalChoice, MuseHost, PollResult, SandboxMode, SerializedPoller, SessionInfo,
-    UiEvent, UserInputQuestion, MAX_OUTPUT_LENGTH_BYTES,
+
+/// Re-exporta o estado puro do chat (era tudo neste arquivo): `app.rs` fica
+/// com a janela, a rede e a renderizacao; `chat.rs` com o reducer e os
+/// auxiliares sem `egui`; `theme.rs` com o sistema de design.
+pub use super::chat::{
+    format_approval_choice_label, history_entries, truncate_summary, ApprovalCard, ChatEntry,
+    ChatState, InputPromptCard,
 };
-
-// Monocromatico, claro ou escuro. Cor so para significado (estado, erro, aviso), em tons que
-// passam 4.5:1 sobre o fundo do tema. O tema vive num atomico para as funcoes de cor
-// nao precisarem de contexto.
-static DARK_THEME: AtomicBool = AtomicBool::new(false);
-
-fn pick(light: (u8, u8, u8), dark: (u8, u8, u8)) -> egui::Color32 {
-    let (r, g, b) = if DARK_THEME.load(Ordering::Relaxed) { dark } else { light };
-    egui::Color32::from_rgb(r, g, b)
-}
-
-fn bg_root() -> egui::Color32 { pick((0xff, 0xff, 0xff), (0x0b, 0x0b, 0x0c)) }
-fn bg_panel() -> egui::Color32 { pick((0xf7, 0xf6, 0xf3), (0x13, 0x13, 0x14)) }
-fn bg_elevated() -> egui::Color32 { pick((0xff, 0xff, 0xff), (0x1a, 0x1a, 0x1c)) }
-/// Borda de campos e botoes: 3:1 ou mais contra os paineis (a subtle e so decorativa).
-fn border_control() -> egui::Color32 { pick((0x8c, 0x8c, 0x88), (0x80, 0x80, 0x84)) }
-fn border_subtle() -> egui::Color32 { pick((0xe5, 0xe4, 0xe0), (0x2a, 0x2a, 0x2d)) }
-fn text_primary() -> egui::Color32 { pick((0x11, 0x11, 0x11), (0xee, 0xee, 0xef)) }
-fn text_muted() -> egui::Color32 { pick((0x6b, 0x6b, 0x67), (0xa1, 0xa1, 0xa6)) }
-/// Tinta principal: botoes primarios (texto na cor do fundo) e titulos.
-fn accent_ink() -> egui::Color32 { pick((0x11, 0x11, 0x11), (0xee, 0xee, 0xef)) }
-fn accent_emerald() -> egui::Color32 { pick((0x34, 0x65, 0x38), (0x6f, 0xcf, 0x8a)) }
-fn danger_red() -> egui::Color32 { pick((0x9f, 0x2f, 0x2d), (0xf2, 0x8b, 0x82)) }
-fn warn_amber() -> egui::Color32 { pick((0x95, 0x64, 0x00), (0xe3, 0xb3, 0x41)) }
-fn danger_tint() -> egui::Color32 { pick((0xfd, 0xeb, 0xec), (0x2a, 0x15, 0x17)) }
-fn hover_fill() -> egui::Color32 { pick((0xef, 0xee, 0xea), (0x24, 0x24, 0x27)) }
-fn press_fill() -> egui::Color32 { pick((0xe3, 0xe2, 0xde), (0x2e, 0x2e, 0x32)) }
-
-/// Largura maxima do conteudo central (conversa e campo de mensagem).
-const CONTENT_MAX_W: f32 = 560.0;
-
-const APPROVAL_SUMMARY_MAX_CHARS: usize = 200;
-const TOOL_OUTPUT_PREVIEW_CHARS: usize = 600;
-
-/// Servidor MCP de Computer Use deste app, no formato de `config.mcpServers` do host. Vale na
-/// criacao e na retomada da sessao: o caminho do arquivo de nivel muda a cada janela.
-fn screen_mcp_servers(level_file: &Path) -> Result<Value, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("Não foi possível localizar o executável atual para o MCP: {e}"))?;
-    Ok(json!({
-        "muse-cowork-screen": {
-            "transport": "stdio",
-            "command": exe.to_string_lossy().to_string(),
-            "args": ["--mcp-screen", "--level-file", level_file.to_string_lossy().to_string()]
-        }
-    }))
-}
-
-/// Branch criado junto com o worktree `name`.
-fn worktree_branch(name: &str) -> String {
-    format!("muse/{name}")
-}
-
-/// Remove o worktree `root` do projeto (e seu branch). O nome da pasta define o branch.
-fn remove_session_worktree(project: &Path, root: &str) -> Result<(), String> {
-    let path = Path::new(root);
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "caminho de worktree invalido".to_string())?;
-    worktree::remove(project, path, &worktree_branch(name))
-}
-
-/// Trunca resumo de approval em no maximo `max_chars` caracteres.
-/// Converte `session/read.history.items` em entradas de chat (melhor esforco:
-/// so mensagens de usuario/assistente com texto).
-pub fn history_entries(read: &serde_json::Value) -> Vec<ChatEntry> {
-    let items = read
-        .pointer("/history/items")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    for item in items {
-        let kind = item.get("kind").and_then(serde_json::Value::as_str).unwrap_or("");
-        let text = item
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                item.get("content").and_then(serde_json::Value::as_array).map(|parts| {
-                    parts
-                        .iter()
-                        .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("")
-                })
-            })
-            .unwrap_or_default();
-        if text.is_empty() {
-            continue;
-        }
-        let item_id = item
-            .get("itemId")
-            .or_else(|| item.get("id"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        match kind {
-            "userMessage" => out.push(ChatEntry::User { text }),
-            "agentMessage" => out.push(ChatEntry::Assistant { item_id, text }),
-            _ => {}
-        }
-    }
-    out
-}
-
-pub fn truncate_summary(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    let keep = max_chars.saturating_sub(3);
-    let mut out: String = trimmed.chars().take(keep).collect();
-    out.push_str("...");
-    out
-}
-
-/// Formata o rotulo do botao de escolha de aprovacao com escopo visivel.
-pub fn format_approval_choice_label(choice: &ApprovalChoice) -> String {
-    match choice.scope.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(scope) => format!("{} [{scope}]", choice.label),
-        None => choice.label.clone(),
-    }
-}
-
-/// Entrada no historico de chat de uma sessao.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ChatEntry {
-    User {
-        text: String,
-    },
-    Assistant {
-        item_id: String,
-        text: String,
-    },
-    Thinking {
-        item_id: String,
-        text: String,
-        open: bool,
-    },
-    Tool {
-        item_id: String,
-        text: String,
-        output_ref: Option<String>,
-        loaded_bytes: u64,
-        has_more: bool,
-    },
-    SystemNotice {
-        text: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ApprovalCard {
-    pub session_id: String,
-    pub approval_id: String,
-    pub requirement_id: Value,
-    pub tool_name: String,
-    pub summary: String,
-    pub choices: Vec<ApprovalChoice>,
-    pub error: Option<String>,
-    pub busy: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct InputPromptCard {
-    pub session_id: String,
-    pub input_id: String,
-    pub tool_name: String,
-    pub questions: Vec<UserInputQuestion>,
-    pub selected_single: HashMap<String, String>,
-    pub selected_multi: HashMap<String, HashSet<String>>,
-    pub free_text: HashMap<String, String>,
-    pub error: Option<String>,
-    pub busy: bool,
-}
-
-/// Estado puro e testavel do chat (reducer separado do desenho `egui`).
-#[derive(Debug, Default, Clone)]
-pub struct ChatState {
-    pub entries_by_session: HashMap<String, Vec<ChatEntry>>,
-    pub approvals: Vec<ApprovalCard>,
-    pub input_prompts: Vec<InputPromptCard>,
-    pub running_sessions: HashSet<String>,
-    /// Envios (`turn/start`) em voo por sessao: contam como "rodando" ate o host confirmar.
-    pub pending_starts: HashMap<String, HashSet<u64>>,
-    next_send_id: u64,
-    pub stopping_sessions: HashSet<String>,
-    pub last_host_exit: Option<Vec<String>>,
-}
-
-impl ChatState {
-    pub fn push_user_message(&mut self, session_id: &str, text: String) {
-        self.entries_by_session
-            .entry(session_id.to_string())
-            .or_default()
-            .push(ChatEntry::User { text });
-    }
-
-    pub fn append_tool_chunk(
-        &mut self,
-        session_id: &str,
-        item_id: &str,
-        chunk: &str,
-        next_offset: u64,
-        has_more: bool,
-    ) {
-        if let Some(entries) = self.entries_by_session.get_mut(session_id) {
-            if let Some(ChatEntry::Tool {
-                text,
-                loaded_bytes,
-                has_more: more,
-                ..
-            }) = entries
-                .iter_mut()
-                .rev()
-                .find(|e| matches!(e, ChatEntry::Tool { item_id: id, .. } if id == item_id))
-            {
-                // item/readOutput devolve a saida desde o byte 0: o primeiro bloco
-                // substitui o que ja veio por item/delta (evita duplicar o prefixo).
-                if *loaded_bytes == 0 {
-                    text.clear();
-                }
-                text.push_str(chunk);
-                *loaded_bytes = next_offset;
-                *more = has_more;
-            }
-        }
-    }
-
-    /// Aplica um `UiEvent` produzido pelo pump MSP.
-    pub fn apply(&mut self, event: UiEvent) {
-        match event {
-            UiEvent::Text {
-                session,
-                item,
-                delta,
-            } => {
-                let entries = self.entries_by_session.entry(session).or_default();
-                if let Some(ChatEntry::Assistant { text, .. }) = entries
-                    .iter_mut()
-                    .rev()
-                    .find(|e| matches!(e, ChatEntry::Assistant { item_id, .. } if item_id == &item))
-                {
-                    text.push_str(&delta);
-                } else {
-                    entries.push(ChatEntry::Assistant {
-                        item_id: item,
-                        text: delta,
-                    });
-                }
-            }
-            UiEvent::Thinking {
-                session,
-                item,
-                delta,
-            } => {
-                let entries = self.entries_by_session.entry(session).or_default();
-                if let Some(ChatEntry::Thinking { text, .. }) = entries
-                    .iter_mut()
-                    .rev()
-                    .find(|e| matches!(e, ChatEntry::Thinking { item_id, .. } if item_id == &item))
-                {
-                    text.push_str(&delta);
-                } else {
-                    entries.push(ChatEntry::Thinking {
-                        item_id: item,
-                        text: delta,
-                        open: true,
-                    });
-                }
-            }
-            UiEvent::ToolOutput {
-                session,
-                item,
-                delta,
-                output_ref,
-            } => {
-                let entries = self.entries_by_session.entry(session).or_default();
-                if let Some(ChatEntry::Tool {
-                    text,
-                    output_ref: oref,
-                    has_more,
-                    ..
-                }) = entries
-                    .iter_mut()
-                    .rev()
-                    .find(|e| matches!(e, ChatEntry::Tool { item_id, .. } if item_id == &item))
-                {
-                    text.push_str(&delta);
-                    if output_ref.is_some() {
-                        *oref = output_ref;
-                        *has_more = true;
-                    }
-                } else {
-                    let has_more = output_ref.is_some();
-                    entries.push(ChatEntry::Tool {
-                        item_id: item,
-                        text: delta,
-                        output_ref,
-                        loaded_bytes: 0,
-                        has_more,
-                    });
-                }
-            }
-            UiEvent::ItemDone {
-                session,
-                item,
-                output_ref,
-                ..
-            } => {
-                if let Some(entries) = self.entries_by_session.get_mut(&session) {
-                    for entry in entries.iter_mut() {
-                        match entry {
-                            ChatEntry::Thinking { item_id, open, .. } if item_id == &item => {
-                                *open = false;
-                            }
-                            ChatEntry::Tool {
-                                item_id,
-                                output_ref: oref,
-                                has_more,
-                                ..
-                            } if item_id == &item && output_ref.is_some() => {
-                                *oref = output_ref.clone();
-                                *has_more = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            UiEvent::ApprovalRequest {
-                session,
-                approval_id,
-                requirement_id,
-                tool_name,
-                summary,
-                choices,
-                ..
-            } => {
-                let truncated = truncate_summary(&summary, APPROVAL_SUMMARY_MAX_CHARS);
-                if let Some(existing) = self
-                    .approvals
-                    .iter_mut()
-                    .find(|a| a.session_id == session && a.approval_id == approval_id)
-                {
-                    existing.requirement_id = requirement_id;
-                    if !tool_name.is_empty() {
-                        existing.tool_name = tool_name;
-                    }
-                    if !truncated.is_empty() {
-                        existing.summary = truncated;
-                    }
-                    // approval/updated pode vir so com o novo requirementId.
-                    if !choices.is_empty() {
-                        existing.choices = choices;
-                    }
-                    existing.busy = false;
-                } else {
-                    self.approvals.push(ApprovalCard {
-                        session_id: session,
-                        approval_id,
-                        requirement_id,
-                        tool_name,
-                        summary: truncated,
-                        choices,
-                        error: None,
-                        busy: false,
-                    });
-                }
-            }
-            UiEvent::ApprovalResolved {
-                session,
-                approval_id,
-                ..
-            } => {
-                self.approvals
-                    .retain(|a| !(a.session_id == session && a.approval_id == approval_id));
-            }
-            UiEvent::InputRequest {
-                session,
-                input_id,
-                tool_name,
-                questions,
-            } => {
-                if !self
-                    .input_prompts
-                    .iter()
-                    .any(|p| p.session_id == session && p.input_id == input_id)
-                {
-                    self.input_prompts.push(InputPromptCard {
-                        session_id: session,
-                        input_id,
-                        tool_name,
-                        questions,
-                        selected_single: HashMap::new(),
-                        selected_multi: HashMap::new(),
-                        free_text: HashMap::new(),
-                        error: None,
-                        busy: false,
-                    });
-                }
-            }
-            UiEvent::Status {
-                session,
-                running,
-                terminal,
-            } => {
-                if running {
-                    self.running_sessions.insert(session);
-                } else {
-                    self.running_sessions.remove(&session);
-                    if terminal.is_some() {
-                        self.stopping_sessions.remove(&session);
-                    }
-                }
-            }
-            UiEvent::HostExited { stderr_tail } => {
-                self.running_sessions.clear();
-                self.pending_starts.clear();
-                self.stopping_sessions.clear();
-                self.last_host_exit = Some(stderr_tail.clone());
-                let msg = if stderr_tail.is_empty() {
-                    "Host `muse serve` encerrou.".to_string()
-                } else {
-                    format!(
-                        "Host `muse serve` encerrou.\n{}",
-                        stderr_tail.join("\n")
-                    )
-                };
-                for entries in self.entries_by_session.values_mut() {
-                    entries.push(ChatEntry::SystemNotice { text: msg.clone() });
-                }
-            }
-        }
-    }
-
-    pub fn any_running(&self) -> bool {
-        !self.running_sessions.is_empty() || !self.pending_starts.is_empty()
-    }
-
-    pub fn is_running(&self, session: &str) -> bool {
-        self.running_sessions.contains(session) || self.pending_starts.contains_key(session)
-    }
-
-    /// Registra um `turn/start` em voo; conta como "rodando" ate o RPC responder.
-    pub fn start_begin(&mut self, session: &str) -> u64 {
-        self.next_send_id += 1;
-        let id = self.next_send_id;
-        self.pending_starts.entry(session.to_string()).or_default().insert(id);
-        id
-    }
-
-    /// O RPC de `turn/start` respondeu (o estado real passa a vir dos eventos do host).
-    pub fn start_done(&mut self, session: &str, id: u64) {
-        if let Some(ids) = self.pending_starts.get_mut(session) {
-            ids.remove(&id);
-            if ids.is_empty() {
-                self.pending_starts.remove(session);
-            }
-        }
-        // Sem turno rodando nem envio em voo, um "Parando..." nao tem mais o que esperar.
-        if !self.is_running(session) {
-            self.stopping_sessions.remove(session);
-        }
-    }
-
-    /// Um `turn/start` falhou: desfaz so a sua parte do estado otimista.
-    pub fn start_failed(&mut self, session: &str, id: u64) {
-        self.start_done(session, id);
-    }
-}
-
-/// Uma linha do catalogo de modelos do host (`model/list`).
-#[derive(Debug, Clone, PartialEq)]
-struct ModelChoice {
-    model_id: String,
-    label: String,
-    provider_id: Option<String>,
-    profile_id: Option<String>,
-    active: bool,
-}
-
-const MODELS_ERROR_PREFIX: &str = "Não consegui listar os modelos";
-
-/// Le `models[]` de `model/list`; linhas sem `modelId` sao ignoradas.
-fn parse_models(res: &Value) -> Vec<ModelChoice> {
-    let text = |m: &Value, keys: &[&str]| {
-        keys.iter()
-            .filter_map(|k| m.get(*k).and_then(Value::as_str))
-            .find(|s| !s.trim().is_empty())
-            .map(str::to_string)
-    };
-    res.get("models")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|m| {
-                    let model_id = text(m, &["modelId", "model_id", "id"])?;
-                    Some(ModelChoice {
-                        label: text(m, &["displayLabel", "display_label", "label"])
-                            .unwrap_or_else(|| model_id.clone()),
-                        provider_id: text(m, &["providerId", "provider_id"]),
-                        profile_id: text(m, &["profileId", "profile_id"]),
-                        active: m.get("isActive").and_then(Value::as_bool).unwrap_or(false),
-                        model_id,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Anexo do campo de mensagem: imagem vai como parte `image` do turno; outros arquivos
-/// viram uma linha com o caminho, porque o host so aceita texto, imagem e skill.
-#[derive(Debug, Clone)]
-struct Attachment {
-    name: String,
-    kind: AttachKind,
-}
-
-#[derive(Debug, Clone)]
-enum AttachKind {
-    Image { media_type: String, base64: String },
-    Path(String),
-}
-
-/// Transforma o erro cru do host em uma frase com causa e proximo passo. A primeira linha e a
-/// mensagem; depois de `\n` vem o detalhe tecnico, que o aviso mostra em letra menor.
-fn friendly_error(action: &str, raw: &str) -> String {
-    if raw.contains("approval_mode_ceiling") || raw.contains("approval mode ceiling") {
-        return format!(
-            "O host não permite esse modo de aprovação neste ambiente. Escolha outro modo.\nDetalhe: {raw}"
-        );
-    }
-    let cause = if raw.contains("timed out") {
-        "o host demorou demais para responder"
-    } else if raw.contains("write failed") || raw.contains("dropped") || raw.contains("EOF") {
-        "o host não está respondendo"
-    } else {
-        ""
-    };
-    if cause.is_empty() {
-        format!("Não consegui {action}. Tente de novo; se continuar, reconecte o host.\nDetalhe: {raw}")
-    } else {
-        format!("Não consegui {action}: {cause}. Tente de novo ou reconecte o host.\nDetalhe: {raw}")
-    }
-}
-
-/// Modo a mostrar quando a troca de aprovacao falhou: volta ao anterior, salvo se o
-/// usuario ja escolheu outro modo enquanto o host respondia.
-fn reverted_approval_mode(current: &str, attempted: &str, prev: &str) -> String {
-    if current == attempted {
-        prev.to_string()
-    } else {
-        current.to_string()
-    }
-}
-
-/// Acrescenta `note` ao fim da primeira linha (a mensagem), antes do detalhe tecnico.
-fn with_note(error: &str, note: &str) -> String {
-    match error.split_once('\n') {
-        Some((head, detail)) => format!("{head} {note}\n{detail}"),
-        None => format!("{error} {note}"),
-    }
-}
-
-/// Busca o catalogo de modelos quando a sessao ativa mudou, e tenta de novo depois de uma
-/// falha so quando o prazo do `retry_at` passar (evita repetir a cada quadro).
-fn should_fetch_models(
-    models_for: Option<&str>,
-    active: &str,
-    retry_at: Option<Instant>,
-    now: Instant,
-) -> bool {
-    models_for != Some(active) && retry_at.is_none_or(|t| now >= t)
-}
-
-/// Rascunho do campo de mensagem por sessao: troca de sessao guarda o atual e carrega o outro.
-type Drafts = HashMap<String, (String, Vec<Attachment>)>;
-
-fn swap_draft(
-    drafts: &mut Drafts,
-    from: Option<&str>,
-    to: Option<&str>,
-    composer: &mut String,
-    attachments: &mut Vec<Attachment>,
-) {
-    if let Some(from) = from {
-        let current = (std::mem::take(composer), std::mem::take(attachments));
-        if current.0.is_empty() && current.1.is_empty() {
-            drafts.remove(from);
-        } else {
-            drafts.insert(from.to_string(), current);
-        }
-    }
-    if let Some((text, atts)) = to.and_then(|t| drafts.remove(t)) {
-        *composer = text;
-        *attachments = atts;
-    }
-}
-
-/// O que o usuario enviou, guardado ate o host confirmar o turno: se o envio falhar,
-/// volta para o campo de mensagem em vez de se perder.
-struct SentDraft {
-    text: String,
-    attachments: Vec<Attachment>,
-}
-
-/// Devolve o rascunho ao campo so se o usuario ainda nao escreveu outra coisa.
-fn restore_draft(composer: &mut String, attachments: &mut Vec<Attachment>, draft: SentDraft) -> bool {
-    if !composer.trim().is_empty() || !attachments.is_empty() {
-        return false;
-    }
-    *composer = draft.text;
-    *attachments = draft.attachments;
-    true
-}
-
-/// Texto que aparece no chat: a mensagem inteira mais a lista de anexos.
-fn user_bubble_text(original: &str, attachment_names: &[&str]) -> String {
-    if attachment_names.is_empty() {
-        original.to_string()
-    } else {
-        format!("{original}\n[anexos: {}]", attachment_names.join(", "))
-    }
-}
-
-fn load_attachment(path: &Path) -> Result<Attachment, String> {
-    use base64::Engine;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("arquivo")
-        .to_string();
-    let media_type = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("png") => Some("image/png"),
-        Some("jpg" | "jpeg") => Some("image/jpeg"),
-        Some("gif") => Some("image/gif"),
-        Some("webp") => Some("image/webp"),
-        _ => None,
-    };
-    let Some(media_type) = media_type else {
-        return Ok(Attachment { name, kind: AttachKind::Path(path.display().to_string()) });
-    };
-    // O tamanho vem dos metadados: ler primeiro um arquivo enorme travaria a janela.
-    let size = std::fs::metadata(path).map_err(|e| format!("Não li {name}: {e}"))?.len();
-    if size == 0 || size > crate::protocol::muse_rpc::MAX_TURN_IMAGE_BYTES as u64 {
-        return Err(format!("{name}: a imagem precisa ter até 5 MB."));
-    }
-    let bytes = std::fs::read(path).map_err(|e| format!("Não li {name}: {e}"))?;
-    Ok(Attachment {
-        name,
-        kind: AttachKind::Image {
-            media_type: media_type.to_string(),
-            base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-        },
-    })
-}
+use super::theme::{apply_theme, CONTENT_MAX_W};
+use super::chat::{
+    friendly_error, load_attachment, parse_models, reconnect_delay, remove_session_worktree,
+    restore_draft, reverted_approval_mode, screen_mcp_servers, should_fetch_models, swap_draft,
+    user_bubble_text, with_note, worktree_branch, Attachment, AttachKind, Drafts, ModelChoice,
+    SentDraft, MAX_RECONNECTS, MODELS_ERROR_PREFIX, STABLE_HOST,
+};
+use super::theme::{
+    accent_blue, accent_emerald, accent_link, accent_ink, bg_elevated, bg_panel, bg_root, border_control,
+    border_subtle, danger_red, danger_tint, ghost_button, hover_fill, press_fill,
+    primary_button, secondary_button, text_muted, warn_amber,
+    TOOL_OUTPUT_PREVIEW_CHARS,
+};
 
 /// Mensagens retornadas das tarefas tokio assincronas para a thread da UI.
 enum AsyncMsg {
+    /// Pasta escolhida em "Abrir…" (`None` = o usuario cancelou).
+    ProjectPicked(Option<String>),
     AttachmentsLoaded(Vec<Result<Attachment, String>>),
     ModelsLoaded {
         session_id: String,
@@ -773,6 +132,8 @@ pub struct MuseCoworkApp {
     connected_at: Option<Instant>,
     act_confirmed_this_session: bool,
     pending_act_dialog: bool,
+    /// Confirmacao antes de ligar "Sem perguntas" (`allowAll`): um clique errado liberaria tudo.
+    pending_yolo_dialog: bool,
     settings_open: bool,
     pending_kill_dialog: bool,
     /// Liga a conexao automatica; apos uma falha so volta quando o usuario muda algo.
@@ -786,12 +147,20 @@ pub struct MuseCoworkApp {
     draft_for: Option<String>,
     models_retry_at: Option<Instant>,
     picking_files: bool,
+    picking_project: bool,
 
     selected_project: Option<String>,
     new_project_input: String,
     isolate_worktree: bool,
     approval_mode: String,
     session_filter: String,
+    /// Ctrl+K pediu foco na busca de sessões; consumido em `render_sidebar_body`.
+    focus_session_search: bool,
+    /// Formulário de adição de MCP próprio em Configurações.
+    mcp_new_name: String,
+    mcp_new_command: String,
+    mcp_new_args: String,
+    mcp_form_error: Option<String>,
     sandbox_mode: SandboxMode,
 
     host: Option<Arc<MuseHost>>,
@@ -813,15 +182,27 @@ pub struct MuseCoworkApp {
 
 impl MuseCoworkApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>) -> Self {
-        let config = load_config();
+        let (mut config, config_warning) = load_config_with_warning();
+        install_system_font(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, config.dark_theme);
         let level_file = level_state_file_path();
         remove_stale_level_files();
         let _ = write_level_file(&level_file, config.computer_use_level);
         let agent_overlay = super::overlay::AgentOverlay::spawn(click_file_path(&level_file));
         let agent_active = Arc::new(AtomicBool::new(false));
-        spawn_level_heartbeat(&rt, cc.egui_ctx.clone(), level_file.clone(), agent_active.clone());
-        let selected_project = config.projects.first().cloned();
+        spawn_level_heartbeat(
+            &rt,
+            cc.egui_ctx.clone(),
+            level_file.clone(),
+            agent_active.clone(),
+        );
+        // "Observar e agir" nunca volta sozinho depois de reabrir: o usuario liga de novo (e confirma).
+        config.computer_use_level = startup_level(config.computer_use_level);
+        let selected_project = config
+            .last_project
+            .clone()
+            .filter(|p| config.projects.contains(p) && std::path::Path::new(p).is_dir())
+            .or_else(|| config.projects.first().cloned());
         let (tx, rx) = mpsc::unbounded_channel();
 
         Self {
@@ -835,6 +216,7 @@ impl MuseCoworkApp {
             connected_at: None,
             act_confirmed_this_session: false,
             pending_act_dialog: false,
+            pending_yolo_dialog: false,
             settings_open: false,
             pending_kill_dialog: false,
             auto_connect: true,
@@ -847,11 +229,17 @@ impl MuseCoworkApp {
             draft_for: None,
             models_retry_at: None,
             picking_files: false,
+            picking_project: false,
             selected_project,
             new_project_input: String::new(),
             isolate_worktree: false,
             approval_mode: "workspace".to_string(),
             session_filter: String::new(),
+            focus_session_search: false,
+            mcp_new_name: String::new(),
+            mcp_new_command: String::new(),
+            mcp_new_args: String::new(),
+            mcp_form_error: None,
             sandbox_mode: SandboxMode::Workspace,
             host: None,
             host_workspace: None,
@@ -861,7 +249,7 @@ impl MuseCoworkApp {
             session_moved_roots: HashMap::new(),
             chat: ChatState::default(),
             composer_text: String::new(),
-            banner_error: None,
+            banner_error: config_warning,
             status_line: "Desconectado".to_string(),
             tx,
             rx,
@@ -872,11 +260,18 @@ impl MuseCoworkApp {
     fn drain_async_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                AsyncMsg::ProjectPicked(path) => {
+                    self.picking_project = false;
+                    if let Some(p) = path {
+                        self.add_and_select_project(p);
+                    }
+                }
                 AsyncMsg::AttachmentsLoaded(items) => {
                     self.picking_files = false;
                     for item in items {
                         if self.attachments.len() >= crate::protocol::muse_rpc::MAX_TURN_IMAGES {
-                            self.banner_error = Some("Máximo de 7 anexos por mensagem.".to_string());
+                            self.banner_error =
+                                Some("Máximo de 7 anexos por mensagem.".to_string());
                             break;
                         }
                         match item {
@@ -900,12 +295,17 @@ impl MuseCoworkApp {
                                 self.status_line = format!("{MODELS_ERROR_PREFIX}: {e}");
                                 // Tenta de novo em 3 s: uma falha logo apos conectar e comum.
                                 self.models_for = None;
-                                self.models_retry_at = Some(Instant::now() + Duration::from_secs(3));
+                                self.models_retry_at =
+                                    Some(Instant::now() + Duration::from_secs(3));
                             }
                         }
                     }
                 }
-                AsyncMsg::ModelSet { session_id, model_id, result } => match result {
+                AsyncMsg::ModelSet {
+                    session_id,
+                    model_id,
+                    result,
+                } => match result {
                     Ok(()) => {
                         if self.active_session_id.as_deref() == Some(session_id.as_str()) {
                             for m in &mut self.models {
@@ -935,13 +335,15 @@ impl MuseCoworkApp {
                     self.host_workspace = Some(workspace);
                     self.poller = Some(poller);
                     self.sessions = sessions;
+                    apply_hidden_filter(&mut self.sessions, &self.config.hidden_sessions);
                     self.models.clear();
                     self.models_for = None;
                     self.banner_error = None;
                     // Uma sessao do host anterior nao vale neste host.
-                    let still_valid = self.active_session_id.as_ref().is_some_and(|id| {
-                        self.sessions.iter().any(|s| &s.session_id == id)
-                    });
+                    let still_valid = self
+                        .active_session_id
+                        .as_ref()
+                        .is_some_and(|id| self.sessions.iter().any(|s| &s.session_id == id));
                     if !still_valid {
                         self.active_session_id =
                             self.sessions.first().map(|s| s.session_id.clone());
@@ -991,8 +393,25 @@ impl MuseCoworkApp {
                     self.kick_poll();
                 }
                 AsyncMsg::PollCompleted(poll) => {
+                    let mut retry_stop = Vec::new();
                     for ev in poll.events {
+                        // O turno comecou e havia um "parar" de antes dele:
+                        // agora ha turnId, entao o interrupt vale.
+                        if let UiEvent::Status {
+                            session,
+                            running: true,
+                            terminal: None,
+                        } = &ev.event
+                        {
+                            if self.chat.consume_stop_retry(session) {
+                                retry_stop.push(session.clone());
+                            }
+                        }
                         self.chat.apply(ev.event);
+                    }
+                    self.auto_approve_pending();
+                    for sid in retry_stop {
+                        self.trigger_interrupt_for(sid);
                     }
                     if poll.truncated {
                         self.status_line =
@@ -1040,11 +459,16 @@ impl MuseCoworkApp {
                     error,
                 } => {
                     self.chat.start_failed(&session_id, id);
+                    // A bolha otimista nunca chegou ao host: tira do chat para
+                    // nao parecer enviada, e devolve o rascunho ao campo.
+                    let draft = self.sent_drafts.remove(&id);
+                    if let Some(d) = &draft {
+                        self.chat.remove_unsent_user_message(&session_id, &d.bubble);
+                    }
                     let back = self.active_session_id.as_deref() == Some(session_id.as_str())
-                        && self.sent_drafts.remove(&id).is_some_and(|d| {
+                        && draft.is_some_and(|d| {
                             restore_draft(&mut self.composer_text, &mut self.attachments, d)
                         });
-                    self.sent_drafts.remove(&id);
                     self.banner_error = Some(if back {
                         with_note(&error, "Sua mensagem voltou para o campo.")
                     } else {
@@ -1052,8 +476,14 @@ impl MuseCoworkApp {
                     });
                 }
                 AsyncMsg::InterruptFailed { session_id, error } => {
-                    self.chat.stopping_sessions.remove(&session_id);
-                    self.banner_error = Some(error);
+                    if error.contains("ainda iniciando") {
+                        // O turno ainda nao comecou (sem turnId): mantem o
+                        // "Parando..." e tenta de novo no turn/started.
+                        self.chat.pending_stop_retry.insert(session_id);
+                    } else {
+                        self.chat.stopping_sessions.remove(&session_id);
+                        self.banner_error = Some(error);
+                    }
                 }
                 AsyncMsg::SessionHistory {
                     session_id,
@@ -1068,38 +498,43 @@ impl MuseCoworkApp {
                     session_id,
                     approval_id,
                     result,
-                } => match result {
-                    Ok(terminal) => {
-                        if terminal {
-                            self.chat.approvals.retain(|a| {
-                                !(a.session_id == session_id && a.approval_id == approval_id)
-                            });
-                        } else if let Some(card) = self.chat.approvals.iter_mut().find(|a| {
-                            a.session_id == session_id && a.approval_id == approval_id
-                        }) {
-                            card.busy = false;
-                            card.error = None;
+                } => {
+                    match result {
+                        Ok(terminal) => {
+                            if terminal {
+                                self.chat.approvals.retain(|a| {
+                                    !(a.session_id == session_id && a.approval_id == approval_id)
+                                });
+                            } else if let Some(card) = self.chat.approvals.iter_mut().find(|a| {
+                                a.session_id == session_id && a.approval_id == approval_id
+                            }) {
+                                card.busy = false;
+                                card.deciding = false;
+                                card.error = None;
+                            }
+                            self.auto_approve_pending();
+                            self.kick_poll();
                         }
-                        self.kick_poll();
-                    }
-                    Err(err) => {
-                        if let Some(card) = self.chat.approvals.iter_mut().find(|a| {
-                            a.session_id == session_id && a.approval_id == approval_id
-                        }) {
-                            card.busy = false;
-                            card.error = Some(err);
+                        Err(err) => {
+                            if let Some(card) = self.chat.approvals.iter_mut().find(|a| {
+                                a.session_id == session_id && a.approval_id == approval_id
+                            }) {
+                                card.busy = false;
+                                card.deciding = false;
+                                card.error = Some(err);
+                            }
                         }
                     }
-                },
+                }
                 AsyncMsg::InputAnswerFinished {
                     session_id,
                     input_id,
                     result,
                 } => match result {
                     Ok(()) => {
-                        self.chat.input_prompts.retain(|p| {
-                            !(p.session_id == session_id && p.input_id == input_id)
-                        });
+                        self.chat
+                            .input_prompts
+                            .retain(|p| !(p.session_id == session_id && p.input_id == input_id));
                         self.kick_poll();
                     }
                     Err(err) => {
@@ -1120,17 +555,53 @@ impl MuseCoworkApp {
                     result,
                 } => match result {
                     Ok((chunk, next_offset, has_more)) => {
-                        self.chat
-                            .append_tool_chunk(&session_id, &item_id, &chunk, next_offset, has_more);
+                        self.chat.append_tool_chunk(
+                            &session_id,
+                            &item_id,
+                            &chunk,
+                            next_offset,
+                            has_more,
+                        );
                     }
                     Err(err) => {
-                        self.banner_error = Some(friendly_error("carregar a saída da ferramenta", &err));
+                        self.banner_error =
+                            Some(friendly_error("carregar a saída da ferramenta", &err));
                     }
                 },
                 AsyncMsg::StatusNotice(msg) => {
                     self.status_line = msg;
                 }
             }
+        }
+    }
+
+    /// Aprova na hora (mesmo com a janela escondida ou em outra sessao) as ferramentas de tela
+    /// quando o usuario ja confirmou "Observar e agir".
+    fn auto_approve_pending(&mut self) {
+        let level = self.config.computer_use_level;
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        for card in &mut self.chat.approvals {
+            let Some(cid) = auto_approve_choice(card, level) else {
+                continue;
+            };
+            card.busy = true;
+            card.deciding = true;
+            let (host, tx) = (host.clone(), self.tx.clone());
+            let (sid, aid, req) = (
+                card.session_id.clone(),
+                card.approval_id.clone(),
+                card.requirement_id.clone(),
+            );
+            self.rt.spawn(async move {
+                let result = host.approve(&sid, &aid, &cid, Some(req)).await;
+                let _ = tx.send(AsyncMsg::ApprovalFinished {
+                    session_id: sid,
+                    approval_id: aid,
+                    result,
+                });
+            });
         }
     }
 
@@ -1187,9 +658,32 @@ impl MuseCoworkApp {
         });
     }
 
+    /// Servidores MCP da sessão: o de tela embutido + os próprios habilitados
+    /// (`AppConfig::custom_mcp_servers_json`), num único objeto. Se o de tela
+    /// falhar, devolve só os próprios — a sessão não falha por causa da tela.
+    /// Devolve `None` se não houver nenhum servidor.
+    fn session_mcp_servers(&self) -> Option<Value> {
+        let mut merged = serde_json::Map::new();
+        if let Ok(screen) = screen_mcp_servers(&self.level_file) {
+            if let Some(obj) = screen.as_object() {
+                merged.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        let custom = self.config.custom_mcp_servers_json();
+        if let Some(obj) = custom.as_object() {
+            merged.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if merged.is_empty() {
+            None
+        } else {
+            Some(Value::Object(merged))
+        }
+    }
+
     fn start_new_session(&mut self) {
         let Some(host) = self.host.clone() else {
-            self.banner_error = Some("Conecte ao host `muse` antes de criar uma sessão.".to_string());
+            self.banner_error =
+                Some("Conecte ao host `muse` antes de criar uma sessão.".to_string());
             return;
         };
         let Some(base_workspace) = self.selected_project.clone() else {
@@ -1199,7 +693,10 @@ impl MuseCoworkApp {
 
         let use_worktree = self.isolate_worktree;
         let approval_mode = self.approval_mode.clone();
-        let level_file = self.level_file.clone();
+        // Sempre registra: com o nível `Off` o servidor lista zero ferramentas, e assim
+        // trocar o nível na barra superior vale também para sessões já abertas.
+        // Calculado aqui (não na tarefa): `session_mcp_servers` lê `self.config`.
+        let mcp_servers = self.session_mcp_servers();
         let tx = self.tx.clone();
 
         self.rt.spawn(async move {
@@ -1220,11 +717,14 @@ impl MuseCoworkApp {
                         (s.clone(), Some(s))
                     }
                     Ok(Err(e)) => {
-                        let _ = tx.send(AsyncMsg::SendError(format!("Erro ao criar worktree: {e}")));
+                        let _ =
+                            tx.send(AsyncMsg::SendError(format!("Erro ao criar worktree: {e}")));
                         return;
                     }
                     Err(e) => {
-                        let _ = tx.send(AsyncMsg::SendError(format!("Tarefa de worktree falhou: {e}")));
+                        let _ = tx.send(AsyncMsg::SendError(format!(
+                            "Tarefa de worktree falhou: {e}"
+                        )));
                         return;
                     }
                 }
@@ -1232,16 +732,7 @@ impl MuseCoworkApp {
                 (base_workspace, None)
             };
 
-            // Sempre registra: com o nivel `Off` o servidor lista zero ferramentas, e assim
-            // trocar o nivel na barra superior vale tambem para sessoes ja abertas.
-            let mcp_servers = match screen_mcp_servers(&level_file) {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    let _ = tx.send(AsyncMsg::SendError(e));
-                    None
-                }
-            };
-
+            // O merge (tela + MCPs próprios) já foi feito em `session_mcp_servers`.
             match host
                 .start_session(&session_root, Some(&approval_mode), mcp_servers)
                 .await
@@ -1268,7 +759,8 @@ impl MuseCoworkApp {
 
     /// Remove o worktree da sessao ativa (git recusa se houver alteracoes nao salvas).
     fn remove_active_worktree(&mut self) {
-        let (Some(sid), Some(project)) = (self.active_session_id.clone(), self.host_workspace.clone())
+        let (Some(sid), Some(project)) =
+            (self.active_session_id.clone(), self.host_workspace.clone())
         else {
             return;
         };
@@ -1282,7 +774,10 @@ impl MuseCoworkApp {
             })
             .await
             .unwrap_or_else(|e| Err(format!("tarefa de worktree falhou: {e}")));
-            let _ = tx.send(AsyncMsg::WorktreeRemoved { session_id: sid, result });
+            let _ = tx.send(AsyncMsg::WorktreeRemoved {
+                session_id: sid,
+                result,
+            });
         });
     }
 
@@ -1308,16 +803,25 @@ impl MuseCoworkApp {
         for a in &attachments {
             match &a.kind {
                 AttachKind::Image { media_type, base64 } => {
-                    images.push((media_type.clone(), base64.clone()));
+                    images.push((media_type.clone(), base64.as_str().to_owned()));
                 }
                 AttachKind::Path(p) => text.push_str(&format!("\n[arquivo anexado: {p}]")),
             }
         }
         let names: Vec<&str> = attachments.iter().map(|a| a.name.as_str()).collect();
-        self.chat.push_user_message(&session_id, user_bubble_text(&original, &names));
+        let bubble = user_bubble_text(&original, &names);
+        self.chat
+            .push_user_message(&session_id, bubble.clone());
         // Marca como rodando ja: o Parar funciona antes do primeiro poll drenar turn/started.
         let send_id = self.chat.start_begin(&session_id);
-        self.sent_drafts.insert(send_id, SentDraft { text: original, attachments });
+        self.sent_drafts.insert(
+            send_id,
+            SentDraft {
+                text: original,
+                bubble,
+                attachments,
+            },
+        );
 
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -1348,7 +852,12 @@ impl MuseCoworkApp {
         let Some(sid) = self.active_session_id.clone() else {
             return;
         };
-        if !should_fetch_models(self.models_for.as_deref(), &sid, self.models_retry_at, Instant::now()) {
+        if !should_fetch_models(
+            self.models_for.as_deref(),
+            &sid,
+            self.models_retry_at,
+            Instant::now(),
+        ) {
             return;
         }
         let Some(host) = self.host.clone().filter(|h| h.is_alive()) else {
@@ -1357,7 +866,7 @@ impl MuseCoworkApp {
         self.models_for = Some(sid.clone());
         self.models.clear();
         let tx = self.tx.clone();
-        let mcp = screen_mcp_servers(&self.level_file).ok();
+        let mcp = self.session_mcp_servers();
         self.rt.spawn(async move {
             // O host so responde `model/list` de sessao carregada; retomar antes evita o erro
             // `sessionNotLoaded` ao abrir uma sessao antiga logo apos conectar.
@@ -1366,7 +875,10 @@ impl MuseCoworkApp {
                 .request("model/list", json!({ "sessionId": sid }))
                 .await
                 .map(|v| parse_models(&v));
-            let _ = tx.send(AsyncMsg::ModelsLoaded { session_id: sid, result });
+            let _ = tx.send(AsyncMsg::ModelsLoaded {
+                session_id: sid,
+                result,
+            });
         });
     }
 
@@ -1394,7 +906,11 @@ impl MuseCoworkApp {
                 )
                 .await
                 .map(|_| ());
-            let _ = tx.send(AsyncMsg::ModelSet { session_id: sid, model_id: choice.model_id, result });
+            let _ = tx.send(AsyncMsg::ModelSet {
+                session_id: sid,
+                model_id: choice.model_id,
+                result,
+            });
         });
     }
 
@@ -1418,6 +934,48 @@ impl MuseCoworkApp {
             let _ = tx.send(AsyncMsg::AttachmentsLoaded(loaded));
         });
     }
+    /// Escolhe a pasta de um projeto pelo seletor do sistema (dialogo fora da thread da UI).
+    fn pick_project(&mut self) {
+        if self.picking_project {
+            return;
+        }
+        self.picking_project = true;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("Abrir projeto")
+                .pick_folder()
+                .await
+                .map(|h| h.path().to_string_lossy().into_owned());
+            let _ = tx.send(AsyncMsg::ProjectPicked(picked));
+        });
+    }
+
+    /// Seleciona um projeto ja conhecido, lembra dele para a proxima abertura e conecta.
+    fn select_project(&mut self, project: String) {
+        self.config.last_project = Some(project.clone());
+        self.selected_project = Some(project);
+        self.auto_connect = true;
+        self.persist_config();
+    }
+
+    /// Adiciona (se for novo) e seleciona.
+    fn add_and_select_project(&mut self, project: String) {
+        if !self.config.projects.contains(&project) {
+            self.config.projects.push(project.clone());
+        }
+        self.select_project(project);
+    }
+
+    /// Tira o projeto da lista; se era o escolhido, vai para o primeiro que ainda existe.
+    fn remove_project(&mut self, project: &str) {
+        let next = self.config.remove_project(project);
+        if self.selected_project.as_deref() == Some(project) {
+            self.selected_project = next;
+        }
+        self.persist_config();
+    }
+
     /// Retoma a sessao no host e carrega o historico (so se o chat local estiver vazio).
     fn load_session(&mut self, session_id: String) {
         let Some(host) = self.host.clone() else {
@@ -1430,7 +988,7 @@ impl MuseCoworkApp {
             .get(&session_id)
             .is_some_and(|e| !e.is_empty());
         let tx = self.tx.clone();
-        let mcp = screen_mcp_servers(&self.level_file).ok();
+        let mcp = self.session_mcp_servers();
         self.rt.spawn(async move {
             if let Err(e) = host.resume_session(&session_id, mcp).await {
                 let _ = tx.send(AsyncMsg::SendError(friendly_error("retomar a sessão", &e)));
@@ -1442,10 +1000,16 @@ impl MuseCoworkApp {
             match host.read_session(&session_id, false).await {
                 Ok(read) => {
                     let entries = history_entries(&read);
-                    let _ = tx.send(AsyncMsg::SessionHistory { session_id, entries });
+                    let _ = tx.send(AsyncMsg::SessionHistory {
+                        session_id,
+                        entries,
+                    });
                 }
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::SendError(friendly_error("carregar o histórico da sessão", &e)));
+                    let _ = tx.send(AsyncMsg::SendError(friendly_error(
+                        "carregar o histórico da sessão",
+                        &e,
+                    )));
                 }
             }
         });
@@ -1455,6 +1019,10 @@ impl MuseCoworkApp {
         let Some(session_id) = self.active_session_id.clone() else {
             return;
         };
+        self.trigger_interrupt_for(session_id);
+    }
+
+    fn trigger_interrupt_for(&mut self, session_id: String) {
         let Some(host) = self.host.clone() else {
             return;
         };
@@ -1498,7 +1066,8 @@ impl MuseCoworkApp {
                 self.retries
             );
         } else {
-            self.status_line = "Não consegui reconectar; use Testar e conectar em Configurações".to_string();
+            self.status_line =
+                "Não consegui reconectar; use Testar e conectar em Configurações".to_string();
         }
     }
 
@@ -1531,8 +1100,16 @@ impl MuseCoworkApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .default_width(420.0)
+            // Sem rolagem as secoes de baixo (Projetos, Host) ficavam fora da
+            // tela em janelas baixas e o "Adicionar" nao era alcancavel.
+            .max_height(600.0)
             .show(ctx, |ui| {
+                // O espacamento entre itens (8) soma com cada add_space: 16 aqui
+                // da 24 reais entre secoes e 4 da 12 reais entre grupos de controles.
                 ui.spacing_mut().item_spacing.y = 8.0;
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(
+                    ui,
+                    |ui| {
 
                 section_label(ui, "Aparência");
                 let mut dark = self.config.dark_theme;
@@ -1546,7 +1123,7 @@ impl MuseCoworkApp {
                     self.persist_config();
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(16.0);
                 section_label(ui, "Computer Use");
                 let current_level = self.config.computer_use_level;
                 egui::ComboBox::from_id_salt("computer_use_level_combo")
@@ -1573,114 +1150,238 @@ impl MuseCoworkApp {
                         }
                     });
 
-                ui.add_space(8.0);
+                ui.add_space(16.0);
+                section_label(ui, "MCPs");
+                // Servidor embutido: o de Computer Use, sempre presente.
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("muse-cowork-screen").strong());
+                    ui.label(
+                        egui::RichText::new("Embutido — Computer Use")
+                            .small()
+                            .color(text_muted()),
+                    );
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Nível: {}",
+                        self.config.computer_use_level.label_pt()
+                    ))
+                    .small()
+                    .color(text_muted()),
+                );
+                // Servidores próprios: checkbox de habilitado, nome, comando +
+                // args em texto pequeno e Remover. As mudanças são aplicadas
+                // depois do laço, para não mutar a lista durante a iteração.
+                ui.add_space(4.0);
+                let mut toggle: Option<(usize, bool)> = None;
+                let mut remove_mcp: Option<usize> = None;
+                for (idx, server) in self.config.mcp_servers.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let mut enabled = server.enabled;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            toggle = Some((idx, enabled));
+                        }
+                        ui.label(egui::RichText::new(&server.name).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(ghost_button("Remover")).clicked() {
+                                remove_mcp = Some(idx);
+                            }
+                        });
+                    });
+                    let detail = if server.args.is_empty() {
+                        server.command.clone()
+                    } else {
+                        format!("{} {}", server.command, server.args.join(" "))
+                    };
+                    ui.label(egui::RichText::new(detail).small().color(text_muted()));
+                    ui.add_space(4.0);
+                }
+                if let Some((idx, enabled)) = toggle {
+                    if let Some(server) = self.config.mcp_servers.get_mut(idx) {
+                        server.enabled = enabled;
+                    }
+                    self.persist_config();
+                }
+                if let Some(idx) = remove_mcp {
+                    self.config.mcp_servers.remove(idx);
+                    self.persist_config();
+                }
+                ui.add_space(4.0);
+                ui.add_sized(
+                    egui::vec2(ui.available_width(), 36.0),
+                    egui::TextEdit::singleline(&mut self.mcp_new_name)
+                        .hint_text("Nome do servidor")
+                        .margin(egui::Margin::symmetric(12, 9)),
+                );
+                ui.add_space(4.0);
+                ui.add_sized(
+                    egui::vec2(ui.available_width(), 36.0),
+                    egui::TextEdit::singleline(&mut self.mcp_new_command)
+                        .hint_text("Comando (ex.: npx)")
+                        .margin(egui::Margin::symmetric(12, 9)),
+                );
+                ui.add_space(4.0);
+                ui.add_sized(
+                    egui::vec2(ui.available_width(), 36.0),
+                    egui::TextEdit::singleline(&mut self.mcp_new_args)
+                        .hint_text("Argumentos (use \"...\" em caminho com espaço)")
+                        .margin(egui::Margin::symmetric(12, 9)),
+                );
+                ui.add_space(4.0);
+                if ui.add(secondary_button("Adicionar servidor")).clicked() {
+                    let name = self.mcp_new_name.trim().to_string();
+                    let command = self.mcp_new_command.trim().to_string();
+                    let args = AppConfig::split_mcp_args(&self.mcp_new_args);
+                    if name.is_empty() {
+                        self.mcp_form_error = Some("Dê um nome ao servidor.".to_string());
+                    } else if command.is_empty() {
+                        self.mcp_form_error = Some("Informe o comando do servidor.".to_string());
+                    } else {
+                        match self.config.add_mcp_server(&name, &command, args) {
+                            Ok(()) => {
+                                self.mcp_new_name.clear();
+                                self.mcp_new_command.clear();
+                                self.mcp_new_args.clear();
+                                self.mcp_form_error = None;
+                                self.persist_config();
+                            }
+                            Err(e) => self.mcp_form_error = Some(e),
+                        }
+                    }
+                }
+                if let Some(err) = &self.mcp_form_error {
+                    ui.label(egui::RichText::new(err).small().color(danger_red()));
+                }
+
+                ui.add_space(16.0);
                 section_label(ui, "Aprovação de ferramentas");
                 let prev_mode = self.approval_mode.clone();
                 egui::ComboBox::from_id_salt("approval_mode_combo")
                     .selected_text(approval_label(&self.approval_mode))
                     .show_ui(ui, |ui| {
                         for m in ["ask", "workspace", "yolo"] {
-                            ui.selectable_value(&mut self.approval_mode, m.to_string(), approval_label(m));
+                            ui.selectable_value(
+                                &mut self.approval_mode,
+                                m.to_string(),
+                                approval_label(m),
+                            );
                         }
                     });
                 if self.approval_mode != prev_mode {
-                    if let (Some(host), Some(sid)) =
-                        (self.host.clone(), self.active_session_id.clone())
-                    {
-                        let mode = self.approval_mode.clone();
-                        let prev = prev_mode.clone();
-                        let tx = self.tx.clone();
-                        self.rt.spawn(async move {
-                            if let Err(e) = host.set_approval_mode(&sid, &mode).await {
-                                let _ = tx.send(AsyncMsg::ApprovalModeFailed {
-                                    attempted: mode,
-                                    prev_mode: prev,
-                                    error: friendly_error("mudar o modo de aprovação", &e),
-                                });
-                            } else {
-                                let _ = tx.send(AsyncMsg::StatusNotice(format!(
-                                    "Modo de aprovação alterado para '{}'", approval_label(&mode)
-                                )));
-                            }
-                        });
+                    if self.approval_mode == "yolo" {
+                        // Volta o seletor e pede confirmacao antes de liberar tudo.
+                        self.approval_mode = prev_mode;
+                        self.pending_yolo_dialog = true;
+                    } else {
+                        self.send_approval_mode(prev_mode);
                     }
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(16.0);
                 section_label(ui, "Programa muse");
-                let bin_resp = ui.add(
+                let bin_resp = ui.add_sized(
+                    egui::vec2(ui.available_width(), 36.0),
                     egui::TextEdit::singleline(&mut self.config.muse_binary)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("muse ou caminho completo"),
+                        .hint_text("muse ou caminho completo")
+                        .margin(egui::Margin::symmetric(12, 9)),
                 );
                 if bin_resp.lost_focus() {
                     self.persist_config();
                 }
                 ui.horizontal(|ui| {
                     let can_test = self.selected_project.is_some() && !self.connecting;
-                    if ui.add_enabled(can_test, egui::Button::new("Testar e conectar")).clicked() {
+                    if ui
+                        .add_enabled(can_test, primary_button("Testar e conectar"))
+                        .clicked()
+                    {
                         self.persist_config();
                         if let Some(proj) = self.selected_project.clone() {
                             self.connect_host(proj);
                         }
                     }
                     if self.selected_project.is_none() {
-                        ui.label(egui::RichText::new("Adicione um projeto para testar.").small().color(text_muted()));
+                        ui.label(
+                            egui::RichText::new("Adicione um projeto para testar.")
+                                .small()
+                                .color(text_muted()),
+                        );
                     }
                 });
                 if !connected_for_test(self) {
                     if let Some(err) = &self.banner_error {
-                        ui.label(egui::RichText::new(err.lines().next().unwrap_or("")).small().color(danger_red()));
+                        ui.label(
+                            egui::RichText::new(err.lines().next().unwrap_or(""))
+                                .small()
+                                .color(danger_red()),
+                        );
                     }
                 }
-                ui.checkbox(&mut self.isolate_worktree, "Isolar cada sessão em git worktree");
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.isolate_worktree,
+                    "Isolar cada sessão em git worktree",
+                );
 
-                ui.add_space(8.0);
+                ui.add_space(16.0);
                 section_label(ui, "Projetos");
                 let mut remove: Option<String> = None;
                 for proj in self.config.projects.clone() {
+                    // Linha do projeto: so o nome da pasta a esquerda, com o
+                    // caminho completo no hover, e o Remover a direita. Antes o
+                    // caminho inteiro ia por baixo do botao e quebrava a linha.
+                    let row_w = ui.available_width();
                     ui.horizontal(|ui| {
-                        ui.label(&proj);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new("Remover").min_size(egui::vec2(72.0, 28.0))).clicked() {
-                                remove = Some(proj.clone());
-                            }
-                        });
+                        ui.allocate_ui_with_layout(
+                            egui::vec2((row_w - 104.0).max(80.0), 36.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(egui::RichText::new(project_name(&proj)))
+                                    .on_hover_text(&proj);
+                            },
+                        );
+                        if ui.add(secondary_button("Remover")).clicked() {
+                            remove = Some(proj.clone());
+                        }
                     });
                 }
                 if let Some(p) = remove {
-                    self.config.projects.retain(|x| x != &p);
-                    if self.selected_project.as_deref() == Some(p.as_str()) {
-                        self.selected_project = self.config.projects.first().cloned();
-                    }
-                    self.persist_config();
+                    self.remove_project(&p);
                 }
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let path_resp = ui.add_sized(
+                        egui::vec2(280.0, 36.0),
                         egui::TextEdit::singleline(&mut self.new_project_input)
-                            .desired_width(280.0)
-                            .hint_text("Caminho da pasta..."),
+                            .hint_text("Caminho da pasta...")
+                            .margin(egui::Margin::symmetric(12, 9)),
                     );
-                    if ui.button("Adicionar").clicked() {
+                    // Enter no campo equivale ao botao: muita gente confirma assim.
+                    let enter = path_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.add(secondary_button("Adicionar")).clicked() || enter {
                         let p = self.new_project_input.trim().to_string();
-                        if !p.is_empty() && !self.config.projects.contains(&p) {
-                            self.config.projects.push(p.clone());
-                            self.selected_project = Some(p);
-                            self.auto_connect = true;
+                        if p.is_empty() {
+                            // Nada digitado: mantem o campo para a pessoa ver.
+                        } else {
+                            // Ja existe: so seleciona; novo: adiciona e seleciona.
+                            self.add_and_select_project(p);
                             self.new_project_input.clear();
-                            self.persist_config();
                         }
                     }
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(16.0);
                 section_label(ui, "Host");
                 let connected = self.host.as_ref().is_some_and(|h| h.is_alive());
                 ui.horizontal(|ui| {
                     status_dot(ui, connected);
-                    ui.label(if connected { "Conectado" } else { "Desconectado" });
+                    ui.label(if connected {
+                        "Conectado"
+                    } else {
+                        "Desconectado"
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let kill_btn = egui::Button::new("Encerrar host");
+                        let kill_btn = secondary_button("Encerrar host");
                         if ui.add_enabled(self.host.is_some(), kill_btn).clicked() {
                             if self.chat.any_running() {
                                 self.pending_kill_dialog = true;
@@ -1689,6 +1390,7 @@ impl MuseCoworkApp {
                             }
                         }
                     });
+                    });
                 });
             });
         self.settings_open = open;
@@ -1696,13 +1398,13 @@ impl MuseCoworkApp {
 
     fn render_sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("sidebar")
-            .default_width(260.0)
-            .min_width(220.0)
+            .default_width(240.0)
+            .min_width(240.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(bg_panel())
-                    .inner_margin(egui::Margin::symmetric(14, 16)),
+                    .inner_margin(egui::Margin::symmetric(12, 16)),
             )
             .show(ctx, |ui| {
                 let connected = self.host.as_ref().is_some_and(|h| h.is_alive());
@@ -1725,9 +1427,8 @@ impl MuseCoworkApp {
                     });
                     if ui
                         .add(
-                            egui::Button::new("Configurações")
-                                .frame(false)
-                                .min_size(egui::vec2(ui.available_width(), 30.0)),
+                            ghost_button("Configurações")
+                                .min_size(egui::vec2(ui.available_width(), 36.0)),
                         )
                         .clicked()
                     {
@@ -1747,7 +1448,7 @@ impl MuseCoworkApp {
         // Marca
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 7.0, accent_ink());
+            ui.painter().rect_filled(rect, 8.0, accent_ink());
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -1764,10 +1465,13 @@ impl MuseCoworkApp {
         if self.config.projects.is_empty() {
             ui.label(egui::RichText::new("Nenhum projeto ainda.").color(text_muted()));
             if ui
-                .add(egui::Button::new("Adicionar projeto").min_size(egui::vec2(width, 32.0)))
+                .add_enabled(
+                    !self.picking_project,
+                    primary_button("Adicionar projeto").min_size(egui::vec2(width, 36.0)),
+                )
                 .clicked()
             {
-                self.settings_open = true;
+                self.pick_project();
             }
         } else {
             let selected_text = self
@@ -1775,18 +1479,58 @@ impl MuseCoworkApp {
                 .as_deref()
                 .map(project_name)
                 .unwrap_or_else(|| "Escolher projeto".to_string());
-            egui::ComboBox::from_id_salt("project_combo")
-                .selected_text(selected_text)
-                .width(width - 8.0)
-                .show_ui(ui, |ui| {
-                    for proj in self.config.projects.clone() {
-                        let sel = self.selected_project.as_deref() == Some(proj.as_str());
-                        if ui.selectable_label(sel, project_name(&proj)).clicked() {
-                            self.selected_project = Some(proj);
-                            self.auto_connect = true;
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("project_combo")
+                    .selected_text(selected_text)
+                    .width(width - 84.0)
+                    .show_ui(ui, |ui| {
+                        for proj in self.config.projects.clone() {
+                            let sel = self.selected_project.as_deref() == Some(proj.as_str());
+                            if ui.selectable_label(sel, project_name(&proj)).clicked() {
+                                self.select_project(proj);
+                            }
                         }
-                    }
+                    });
+                // Sempre visível: abre o seletor de pasta para trazer outro projeto.
+                if ui
+                    .add_enabled(
+                        !self.picking_project,
+                        secondary_button("Abrir…").min_size(egui::vec2(76.0, 36.0)),
+                    )
+                    .on_hover_text("Abrir uma pasta como projeto")
+                    .clicked()
+                {
+                    self.pick_project();
+                }
+            });
+            // Linha compacta: caminho do projeto selecionado, truncado, com o
+            // caminho completo no hover; Remover à direita (mesma lógica de
+            // Configurações › Projetos).
+            if let Some(proj) = self.selected_project.clone() {
+                let mut remove_selected = false;
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2((width - 84.0).max(60.0), 36.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(truncate_summary(&proj, 30))
+                                    .small()
+                                    .color(text_muted()),
+                            )
+                            .on_hover_text(&proj);
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ghost_button("Remover")).clicked() {
+                            remove_selected = true;
+                        }
+                    });
                 });
+                if remove_selected {
+                    self.remove_project(&proj);
+                }
+            }
             ui.add_space(8.0);
 
             let same_workspace = self.selected_project.is_some()
@@ -1795,16 +1539,16 @@ impl MuseCoworkApp {
             // Sem botao de conectar: o app conecta sozinho; falhas se resolvem em Configuracoes.
             if same_workspace {
                 // Botao principal sempre cheio, como no app de referencia.
-                let btn =
-                    egui::Button::new(egui::RichText::new("+ Nova sessão").color(bg_root()).strong())
-                        .fill(accent_ink())
-                        .min_size(egui::vec2(width, 38.0))
-                        .corner_radius(10.0);
+                let btn = primary_button("+ Nova sessão").min_size(egui::vec2(width, 36.0));
                 if ui.add(btn).clicked() {
                     self.start_new_session();
                 }
             } else if self.connecting {
-                ui.label(egui::RichText::new("Conectando ao Muse…").small().color(warn_amber()));
+                ui.label(
+                    egui::RichText::new("Conectando ao Muse…")
+                        .small()
+                        .color(warn_amber()),
+                );
             } else {
                 ui.label(
                     egui::RichText::new("Sem conexão. Veja Configurações › Programa muse.")
@@ -1824,66 +1568,146 @@ impl MuseCoworkApp {
             );
         });
         ui.add_space(4.0);
-        // Busca: filtra a lista pelo titulo.
-        ui.add(
+        // Busca: filtra a lista pelo titulo. Campo de busca com a mesma
+        // altura dos botoes (36), com o texto centralizado na vertical.
+        // Sem a margem vertical simetrica o texto ficava grudado no topo.
+        // O id estavel ("session_search") e o que o Ctrl+K usa para pedir o foco.
+        let search_resp = ui.add_sized(
+            egui::vec2(ui.available_width(), 36.0),
             egui::TextEdit::singleline(&mut self.session_filter)
                 .hint_text("Buscar nas sessões")
-                .font(egui::TextStyle::Small)
-                .desired_width(f32::INFINITY),
+                .font(egui::TextStyle::Body)
+                .id_salt("session_search")
+                .margin(egui::Margin::symmetric(12, 9)),
         );
+        if self.focus_session_search {
+            ui.memory_mut(|mem| mem.request_focus(search_resp.id));
+            self.focus_session_search = false;
+        }
         ui.add_space(4.0);
 
         let has_worktree = self.active_session_id.as_ref().is_some_and(|id| {
             self.session_moved_roots.contains_key(id) && !self.chat.is_running(id)
         });
-        if has_worktree && ui.button("Remover worktree da sessão").clicked() {
+        if has_worktree
+            && ui
+                .add(secondary_button("Remover worktree da sessão"))
+                .clicked()
+        {
             self.remove_active_worktree();
         }
         let sessions = &self.sessions;
         let query = self.session_filter.trim().to_lowercase();
-        let groups = group_sessions(sessions, &query, chrono::Local::now().fixed_offset());
+        let groups = group_sessions(sessions, &query, self.selected_project.as_deref());
+        let chosen = self.selected_project.clone();
+        let known = self.config.projects.clone();
+        let mut pick_project_root: Option<String> = None;
         let active = self.active_session_id.clone();
         let mut open_session: Option<String> = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if sessions.is_empty() {
-                ui.label(egui::RichText::new("Nenhuma sessão.").small().color(text_muted()));
-            } else if groups.is_empty() {
-                ui.label(egui::RichText::new("Nada encontrado.").small().color(text_muted()));
-            }
-            for g in &groups {
-                let total: usize = g.projects.iter().map(|(_, l)| l.len()).sum();
-                // Hoje aberto, os outros recolhidos; numa busca tudo abre para mostrar os achados.
-                egui::CollapsingHeader::new(
-                    egui::RichText::new(format!("{}  {total}", g.bucket.label())).strong().small(),
-                )
-                .id_salt(("day_group", g.bucket.label()))
-                .default_open(g.bucket == DayBucket::Today)
-                .open(if query.is_empty() { None } else { Some(true) })
-                .show(ui, |ui| {
-                    let several = g.projects.len() > 1;
-                    for (project, list) in &g.projects {
-                        if several {
-                            ui.label(egui::RichText::new(project).small().color(text_muted()));
-                        }
-                        for s in list {
-                            let is_active = active.as_deref() == Some(s.session_id.as_str());
-                            let label = if s.running {
-                                format!("{}  (em andamento)", s.title)
-                            } else {
-                                s.title.clone()
-                            };
-                            let resp = ui.add_sized(
-                                [ui.available_width(), 30.0],
-                                egui::SelectableLabel::new(is_active, egui::RichText::new(label).small()),
-                            );
-                            if resp.clicked() {
-                                open_session = Some(s.session_id.clone());
+        let mut hide_session: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if sessions.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Nenhuma sessão.")
+                            .small()
+                            .color(text_muted()),
+                    );
+                } else if groups.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Nada encontrado.")
+                            .small()
+                            .color(text_muted()),
+                    );
+                }
+                for g in &groups {
+                    let is_chosen = match (&g.root, &chosen) {
+                        (Some(r), Some(c)) => root_key(r) == root_key(c),
+                        _ => false,
+                    };
+                    // O projeto escolhido abre e leva um ponto azul; numa busca tudo abre para mostrar os achados.
+                    let title = format!(
+                        "{}{}  {}",
+                        if is_chosen { "● " } else { "" },
+                        g.name,
+                        g.sessions.len()
+                    );
+                    let mut head = egui::RichText::new(title).strong().small();
+                    if is_chosen {
+                        head = head.color(accent_link());
+                    }
+                    let resp = egui::CollapsingHeader::new(head)
+                        .id_salt(("project_group", root_key(g.root.as_deref().unwrap_or(""))))
+                        .default_open(is_chosen)
+                        .open(if query.is_empty() { None } else { Some(true) })
+                        .show(ui, |ui| {
+                            for s in &g.sessions {
+                                let is_active = active.as_deref() == Some(s.session_id.as_str());
+                                // Uma linha so (o host usa o texto do pedido inteiro como titulo).
+                                let short = session_row_title(&s.title);
+                                let label = if s.running {
+                                    format!("{short}  (em andamento)")
+                                } else {
+                                    short
+                                };
+                                // Item de sessao com 40 px de altura (skill ui_design_system).
+                                let resp = ui.add_sized(
+                                    [ui.available_width(), 40.0],
+                                    egui::SelectableLabel::new(
+                                        is_active,
+                                        egui::RichText::new(label).small(),
+                                    ),
+                                );
+                                let resp = if s.title.chars().count() > 50 || s.title.contains('\n') {
+                                    resp.on_hover_text(&s.title)
+                                } else {
+                                    resp
+                                };
+                                if resp.clicked() {
+                                    open_session = Some(s.session_id.clone());
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button("Copiar ID").clicked() {
+                                        ui.ctx().copy_text(s.session_id.clone());
+                                        ui.close_menu();
+                                    }
+                                    // O host nao apaga sessao; esconder daqui e o melhor possivel.
+                                    if ui.button("Remover da lista").clicked() {
+                                        hide_session = Some(s.session_id.clone());
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                        });
+                    // Clicar no nome do projeto o escolhe (se for um projeto da lista).
+                    if resp.header_response.clicked() {
+                        if let Some(r) = &g.root {
+                            if let Some(k) = known.iter().find(|k| root_key(k) == root_key(r)) {
+                                pick_project_root = Some(k.clone());
                             }
                         }
                     }
-                });
+                }
+            });
+        if let Some(p) = pick_project_root {
+            if self.selected_project.as_deref() != Some(p.as_str()) {
+                self.select_project(p);
             }
-        });
+        }
+        if let Some(id) = hide_session {
+            if !self.config.hidden_sessions.contains(&id) {
+                self.config.hidden_sessions.push(id.clone());
+                // Lista de ocultas nao cresce sem fim: guarda as 500 mais novas.
+                let extra = self.config.hidden_sessions.len().saturating_sub(500);
+                self.config.hidden_sessions.drain(..extra);
+                self.persist_config();
+            }
+            self.sessions.retain(|s| s.session_id != id);
+            if self.active_session_id.as_deref() == Some(id.as_str()) {
+                self.active_session_id = None;
+            }
+        }
         if let Some(id) = open_session {
             // Guarda so a sessao nova, a anterior e as que rodam; o resto recarrega ao voltar.
             let previous = self.active_session_id.clone();
@@ -1896,14 +1720,100 @@ impl MuseCoworkApp {
         }
     }
 
+    /// Titulo e subtitulo da barra superior: a sessao ativa e o projeto dela;
+    /// sem sessao, a marca e o projeto selecionado.
+    fn top_bar_title(&self) -> (String, String) {
+        let project = self
+            .selected_project
+            .as_deref()
+            .map(project_name)
+            .unwrap_or_else(|| "Nenhum projeto selecionado".to_string());
+        match &self.active_session_id {
+            Some(sid) => {
+                let session = self.sessions.iter().find(|s| &s.session_id == sid);
+                let title = session
+                    .map(|s| truncate_summary(&s.title, 60))
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "Sessão".to_string());
+                let subtitle = session
+                    .and_then(|s| s.workspace_root.as_deref())
+                    .map(project_name)
+                    .unwrap_or(project);
+                (title, subtitle)
+            }
+            None => ("Muse".to_string(), project),
+        }
+    }
+
     fn render_center(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(bg_root())
-                    .inner_margin(egui::Margin { left: 24, right: 24, top: 20, bottom: 16 }),
+                    // Sem margem lateral nem no topo: a barra superior ocupa a
+                    // largura toda da area central e a coluna de 560 px centra
+                    // o conteudo sozinha. Sobra 16 embaixo, para a linha de
+                    // status nao encostar na borda da janela.
+                    .inner_margin(egui::Margin { left: 0, right: 0, top: 0, bottom: 16 }),
             )
             .show(ctx, |ui| {
+                // Barra superior (skill ui_design_system): 56 px, margem lateral
+                // 16, titulo 20 + subtitulo 13, com a linha divisoria do proprio
+                // painel. O grupo de acoes a direita traz so o indicador de
+                // MCPs (status, nao clicavel): 1 do Computer Use embutido +
+                // os proprios habilitados. Quando existir uma acao principal
+                // na area central, ela vai ali, com 16 px entre os grupos e
+                // 8 px dentro do grupo.
+                let (top_title, top_subtitle) = self.top_bar_title();
+                egui::TopBottomPanel::top("topbar")
+                    .exact_height(56.0)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(bg_root())
+                            .inner_margin(egui::Margin::symmetric(16, 0)),
+                    )
+                    .show_inside(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), ui.available_height()),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    // Sem espacamento entre itens aqui: o subtitulo
+                                    // fica exatamente 4 px abaixo do titulo.
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.label(egui::RichText::new(top_title).size(20.0).strong());
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(top_subtitle)
+                                            .size(13.0)
+                                            .color(text_muted()),
+                                    );
+                                });
+                                // Indicador discreto de MCPs, so status.
+                                let custom_enabled = self
+                                    .config
+                                    .mcp_servers
+                                    .iter()
+                                    .filter(|s| s.enabled)
+                                    .count();
+                                let total = 1 + custom_enabled;
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("MCP: {total}"))
+                                                .small()
+                                                .color(text_muted()),
+                                        )
+                                        .on_hover_text(format!(
+                                            "Computer Use + {custom_enabled} servidores próprios habilitados"
+                                        ));
+                                    },
+                                );
+                            },
+                        );
+                    });
+
                 // Coluna central de largura fixa, como nos apps de chat. Nao da para usar a
                 // margem do Frame: ela e i8 e satura em 127 px.
                 let (offset, width) = content_column(ui.available_width());
@@ -1918,7 +1828,7 @@ impl MuseCoworkApp {
                         .fill(danger_tint())
                         .stroke(egui::Stroke::new(1.0_f32, danger_red()))
                         .inner_margin(egui::Margin::same(8))
-                        .corner_radius(4.0)
+                        .corner_radius(8.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let (head, detail) = match err.split_once('\n') {
@@ -1932,7 +1842,7 @@ impl MuseCoworkApp {
                                         ui.label(egui::RichText::new(d).small().color(text_muted()));
                                     }
                                 });
-                                if ui.add(egui::Button::new("Fechar").min_size(egui::vec2(64.0, 28.0))).clicked() {
+                                if ui.add(secondary_button("Fechar")).clicked() {
                                     self.banner_error = None;
                                 }
                             });
@@ -1942,13 +1852,29 @@ impl MuseCoworkApp {
 
                 // Area de mensagens + cards
                 let active_sid = self.active_session_id.clone();
-                let available_h = (ui.available_height() - 130.0).max(120.0);
+                // Reserva para o rodape (divisoria + composer + linha de status):
+                // sem ela a linha de status cai para fora do painel quando a
+                // conversa enche a area. Numero medido a mao, nao e token da
+                // escala; conferir no Windows com uma conversa longa.
+                // Em conversa o seletor de modelo desce para uma linha abaixo da caixa: mais reserva.
+                let in_conversation = active_sid.is_some();
+                let available_h = (ui.available_height() - if in_conversation { 206.0 } else { 168.0 }).max(120.0);
 
                 // Com sessao a area ocupa a altura toda e o campo de mensagem fica embaixo; so a
                 // tela de boas-vindas (sem sessao) encolhe para o campo ficar no meio.
+                // A altura muda aos poucos: o campo desliza em vez de pular quando a sessao abre ou fecha.
+                let home_h = ((available_h * 0.28).max(24.0) + 200.0).min(available_h);
+                let slide = ui.ctx().animate_bool_with_time_and_easing(
+                    egui::Id::new("composer_slide"),
+                    in_conversation,
+                    0.4,
+                    egui::emath::easing::cubic_out,
+                );
+                let area_h = home_h + (available_h - home_h) * slide;
                 egui::ScrollArea::vertical()
-                    .max_height(available_h)
-                    .auto_shrink([true, active_sid.is_none()])
+                    .max_height(area_h)
+                    .min_scrolled_height(area_h)
+                    .auto_shrink([true, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         if let Some(sid) = active_sid.as_deref() {
@@ -1964,7 +1890,7 @@ impl MuseCoworkApp {
                                         egui::Frame::new()
                                             .fill(bg_elevated())
                                             .stroke(egui::Stroke::new(1.0_f32, accent_ink()))
-                                            .corner_radius(4.0)
+                                            .corner_radius(8.0)
                                             .inner_margin(egui::Margin::same(8))
                                             .show(ui, |ui| {
                                                 ui.label(
@@ -1980,7 +1906,7 @@ impl MuseCoworkApp {
                                         egui::Frame::new()
                                             .fill(bg_panel())
                                             .stroke(egui::Stroke::new(1.0_f32, border_subtle()))
-                                            .corner_radius(4.0)
+                                            .corner_radius(8.0)
                                             .inner_margin(egui::Margin::same(8))
                                             .show(ui, |ui| {
                                                 ui.label(
@@ -2022,7 +1948,7 @@ impl MuseCoworkApp {
                                         egui::Frame::new()
                                             .fill(bg_panel())
                                             .stroke(egui::Stroke::new(1.0_f32, border_subtle()))
-                                            .corner_radius(4.0)
+                                            .corner_radius(8.0)
                                             .inner_margin(egui::Margin::same(8))
                                             .show(ui, |ui| {
                                                 ui.label(
@@ -2041,7 +1967,7 @@ impl MuseCoworkApp {
                                                 };
                                                 ui.label(egui::RichText::new(preview).monospace());
                                                 if let Some(oref) = output_ref {
-                                                    if *has_more && ui.button("Carregar mais").clicked() {
+                                                    if *has_more && ui.add(ghost_button("Carregar mais")).clicked() {
                                                         if let Some(host) = self.host.clone() {
                                                             let sid_owned = sid.to_string();
                                                             let iid = item_id.clone();
@@ -2101,9 +2027,12 @@ impl MuseCoworkApp {
                         } else {
                             ui.add_space((available_h * 0.28).max(24.0));
                             ui.vertical_centered(|ui| {
+                                // Sem espacamento entre itens aqui: os espacos
+                                // sao exatamente os da escala (16, 4 e 16).
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 let (rect, _) = ui
                                     .allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
-                                ui.painter().rect_filled(rect, 12.0, accent_ink());
+                                ui.painter().rect_filled(rect, 8.0, accent_ink());
                                 ui.painter().text(
                                     rect.center(),
                                     egui::Align2::CENTER_CENTER,
@@ -2112,25 +2041,31 @@ impl MuseCoworkApp {
                                     bg_root(),
                                 );
                                 ui.add_space(16.0);
-                                ui.label(egui::RichText::new("Feito para pensar.").size(34.0).strong());
+                                // Heroi virou titulo 20 + subtitulo 13 (decisao
+                                // registrada): mesma hierarquia do resto do app.
+                                ui.label(egui::RichText::new("Feito para pensar.").size(20.0).strong());
+                                ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new("Pensado para ajudar.")
-                                        .size(34.0)
-                                        .strong()
+                                        .size(13.0)
                                         .color(text_muted()),
                                 );
-                                ui.add_space(8.0);
+                                ui.add_space(16.0);
                                 ui.label(
-                                    egui::RichText::new(
-                                        "Escolha um projeto na barra lateral, conecte e inicie uma sessão.",
-                                    )
+                                    egui::RichText::new(if self.config.projects.is_empty() {
+                                        "Adicione um projeto na barra lateral para começar."
+                                    } else {
+                                        "Escolha um projeto e inicie uma sessão na barra lateral."
+                                    })
                                     .color(text_muted()),
                                 );
                             });
                         }
                     });
 
-                ui.add_space(8.0);
+                // Divisoria entre a area de trabalho e o rodape (composer +
+                // linha de status), em vez do espaco solto de antes.
+                ui.separator();
 
                 // Composer multilinha (Enter envia, Shift+Enter quebra linha)
                 let active_sid = self.active_session_id.clone();
@@ -2148,7 +2083,7 @@ impl MuseCoworkApp {
                 egui::Frame::new()
                     .fill(bg_elevated())
                     .stroke(egui::Stroke::new(1.0_f32, border_control()))
-                    .corner_radius(14.0)
+                    .corner_radius(8.0)
                     .inner_margin(egui::Margin::symmetric(16, 12))
                     .show(ui, |ui| {
                         if !self.attachments.is_empty() {
@@ -2162,10 +2097,7 @@ impl MuseCoworkApp {
                                         }
                                     };
                                     if ui
-                                        .add(
-                                            egui::Button::new(egui::RichText::new(label).small())
-                                                .min_size(egui::vec2(0.0, 28.0)),
-                                        )
+                                        .add(secondary_button(&label))
                                         .on_hover_text(format!("{kind}\nClique para remover."))
                                         .clicked()
                                     {
@@ -2194,16 +2126,16 @@ impl MuseCoworkApp {
                         }
                         ui.add_space(8.0);
                         // Linha de altura fixa e itens centralizados: nada fica fora da linha.
-                        // Espacamento proprio da linha: botoes com respiro 20x10, gap de 8.
+                        // Respiro da escala (16, 11), gap de 8.
                         ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width(), 38.0),
+                            egui::vec2(ui.available_width(), 36.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                             // Meio da linha: o seletor de modelo e posto nele por retangulo, porque o
                             // ComboBox ignora o alinhamento do layout e cola no topo.
                             let row_cy = ui.max_rect().center().y;
                             let row_space = ui.spacing_mut();
-                            row_space.button_padding = egui::vec2(20.0, 10.0);
+                            row_space.button_padding = egui::vec2(16.0, 11.0);
                             row_space.item_spacing = egui::vec2(8.0, 8.0);
                             row_space.icon_spacing = 8.0;
                             // Esquerda: anexar como botao de icone (clipe).
@@ -2212,20 +2144,15 @@ impl MuseCoworkApp {
                             let attach = ui
                                 .add_enabled(
                                     attach_enabled,
-                                    egui::Button::new("")
-                                        .frame(false)
-                                        .min_size(egui::vec2(38.0, 38.0))
-                                        .corner_radius(12.0),
+                                    ghost_button("")
+                                        .min_size(egui::vec2(32.0, 32.0)),
                                 )
                                 .on_hover_text("Anexar imagem ou documento");
                             paint_paperclip(
                                 ui.painter(),
                                 attach.rect.center(),
-                                if attach_enabled {
-                                    text_primary()
-                                } else {
-                                    ui.visuals().weak_text_color()
-                                },
+                                // Mesmo cinza do texto-guia do campo.
+                                ui.visuals().weak_text_color(),
                             );
                             if attach.clicked() {
                                 want_attach = true;
@@ -2233,7 +2160,7 @@ impl MuseCoworkApp {
                             // Direita: chip do modelo e botao redondo de enviar/parar.
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if running {
-                                    let stop = round_action_button(ui, !stopping, true, danger_red())
+                                    let stop = icon_action_button(ui, !stopping, true, danger_red())
                                         .on_hover_text("Parar (Esc)");
                                     if stopping {
                                         ui.label(
@@ -2248,99 +2175,44 @@ impl MuseCoworkApp {
                                     let can_send = has_session
                                         && !self.composer_text.trim().is_empty();
                                     let send =
-                                        round_action_button(ui, can_send, false, accent_ink())
+                                        icon_action_button(ui, can_send, false, accent_blue())
                                             .on_hover_text("Enviar");
                                     if can_send && send.clicked() {
                                         self.send_composer();
                                     }
                                 }
-                                let current = self
-                                    .models
-                                    .iter()
-                                    .find(|m| m.active)
-                                    .map(|m| m.label.clone())
-                                    .unwrap_or_else(|| "Modelo".to_string());
-                                // O chip abraca o rotulo: mede o texto e soma seta + respiro.
-                                let label_size = ui.ctx().fonts(|fonts| {
-                                    fonts
-                                        .layout_no_wrap(
-                                            current.clone(),
-                                            egui::TextStyle::Small.resolve(ui.style()),
-                                            egui::Color32::TRANSPARENT,
-                                        )
-                                        .size()
-                                });
-                                let (label_w, label_h) = (label_size.x, label_size.y);
-                                // Espacamento do chip fixado aqui e dentro do ComboBox: a mesma conta
-                                // dimensiona o retangulo e o botao, e o texto cai no centro da linha.
-                                let chip_pad = egui::vec2(20.0, 8.0);
-                                let chip_w = (label_w
-                                    + ui.spacing().icon_width
-                                    + ui.spacing().icon_spacing
-                                    + 2.0 * chip_pad.x
-                                    + 6.0)
-                                    .clamp(72.0, 280.0);
-                                ui.add_enabled_ui(has_session && !running && !self.models.is_empty(), |ui| {
-                                    // Chip sem borda, como no app de referencia: so texto + seta. O ComboBox
-                                    // se posiciona no topo da area livre; a celula com a altura dele deixa a
-                                    // linha centralizar, na mesma altura do clipe e do botao de enviar.
-                                    let chip_h = label_h + 2.0 * chip_pad.y;
-                                    let chip_rect = egui::Rect::from_min_size(
-                                        egui::pos2(
-                                            ui.available_rect_before_wrap().right()
-                                                - chip_w
-                                                - chip_pad.x,
-                                            row_cy - chip_h / 2.0,
-                                        ),
-                                        egui::vec2(chip_w + chip_pad.x, chip_h),
-                                    );
-                                    ui.allocate_new_ui(
-                                        egui::UiBuilder::new().max_rect(chip_rect),
-                                        |ui| {
-                                        ui.spacing_mut().button_padding = chip_pad;
-                                        ui.spacing_mut().interact_size.y = chip_h;
-                                        {
-                                            let v = ui.visuals_mut();
-                                            for w in [
-                                                &mut v.widgets.inactive,
-                                                &mut v.widgets.hovered,
-                                                &mut v.widgets.active,
-                                                &mut v.widgets.open,
-                                            ] {
-                                                w.bg_fill = egui::Color32::TRANSPARENT;
-                                                w.weak_bg_fill = egui::Color32::TRANSPARENT;
-                                                w.bg_stroke = egui::Stroke::NONE;
-                                            }
-                                            v.widgets.hovered.bg_fill = hover_fill();
-                                            v.widgets.active.bg_fill = press_fill();
-                                            v.widgets.open.bg_fill = press_fill();
-                                        }
-                                        egui::ComboBox::from_id_salt("model_combo")
-                                            .selected_text(egui::RichText::new(&current).small())
-                                            .width(chip_w)
-                                            .height(38.0)
-                                            .show_ui(ui, |ui| {
-                                                for m in &self.models {
-                                                    if ui.selectable_label(m.active, &m.label).clicked()
-                                                        && !m.active
-                                                    {
-                                                        chosen_model = Some(m.clone());
-                                                    }
-                                                }
-                                            })
-                                            .response
-                                            .on_disabled_hover_text(
-                                                "Disponível com uma sessão aberta, sem turno em andamento e com a lista de modelos carregada.",
-                                            )
-                                    });
-                                });
+                                let model_enabled = has_session && !running && !self.models.is_empty();
+                                if !in_conversation {
+                                    if let Some(m) =
+                                        model_chip(ui, &self.models, model_enabled, row_cy)
+                                    {
+                                        chosen_model = Some(m);
+                                    }
+                                }
                             });
                         });
                     });
+                // Em conversa o seletor de modelo desce para logo abaixo da caixa; os botoes ficam dentro.
+                if in_conversation {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 34.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let enabled = has_session && !running && !self.models.is_empty();
+                            let cy = ui.max_rect().center().y;
+                            if let Some(m) = model_chip(ui, &self.models, enabled, cy) {
+                                chosen_model = Some(m);
+                            }
+                        },
+                    );
+                }
                 ui.add_space(8.0);
-                ui.vertical_centered(|ui| {
+                // Linha de status alinhada a esquerda do rodape, na mesma borda
+                // do composer, em vez de centralizada abaixo dele.
+                // "Desconectado" ja aparece no rodape da barra lateral: nao repete aqui.
+                if self.status_line != "Desconectado" {
                     ui.label(egui::RichText::new(&self.status_line).small().color(text_muted()));
-                });
+                }
 
                 if let Some(i) = remove_attachment {
                     self.attachments.remove(i);
@@ -2363,12 +2235,12 @@ impl MuseCoworkApp {
         {
             egui::Frame::new()
                 .fill(bg_elevated())
-                .stroke(egui::Stroke::new(1.5_f32, warn_amber()))
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::same(10))
+                .stroke(egui::Stroke::new(1.0_f32, warn_amber()))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(format!("Aprovação necessária: {}", card.tool_name))
+                        egui::RichText::new(approval_title(&card.tool_name))
                             .strong()
                             .color(warn_amber()),
                     );
@@ -2382,10 +2254,11 @@ impl MuseCoworkApp {
                         for choice in &card.choices {
                             let label = format_approval_choice_label(choice);
                             if ui
-                                .add_enabled(!card.busy, egui::Button::new(label))
+                                .add_enabled(!card.busy, secondary_button(&label))
                                 .clicked()
                             {
                                 card.busy = true;
+                                card.deciding = true;
                                 card.error = None;
                                 clicked = Some((
                                     card.session_id.clone(),
@@ -2423,9 +2296,9 @@ impl MuseCoworkApp {
         {
             egui::Frame::new()
                 .fill(bg_elevated())
-                .stroke(egui::Stroke::new(1.5_f32, accent_ink()))
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::same(10))
+                .stroke(egui::Stroke::new(1.0_f32, accent_ink()))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(format!("Pergunta do agente ({})", card.tool_name))
@@ -2467,7 +2340,7 @@ impl MuseCoworkApp {
                         ui.colored_label(danger_red(), err);
                     }
                     if ui
-                        .add_enabled(!card.busy, egui::Button::new("Enviar resposta"))
+                        .add_enabled(!card.busy, primary_button("Enviar resposta"))
                         .clicked()
                     {
                         card.busy = true;
@@ -2540,6 +2413,50 @@ impl MuseCoworkApp {
         }
     }
 
+    /// Manda o modo de aprovacao atual (`self.approval_mode`) ao host; se falhar, a UI volta para `prev`.
+    fn send_approval_mode(&mut self, prev: String) {
+        let (Some(host), Some(sid)) = (self.host.clone(), self.active_session_id.clone()) else {
+            return;
+        };
+        let mode = self.approval_mode.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = host.set_approval_mode(&sid, &mode).await {
+                let _ = tx.send(AsyncMsg::ApprovalModeFailed {
+                    attempted: mode,
+                    prev_mode: prev,
+                    error: friendly_error("mudar o modo de aprovação", &e),
+                });
+            } else {
+                let _ = tx.send(AsyncMsg::StatusNotice(format!(
+                    "Modo de aprovação alterado para '{}'",
+                    approval_label(&mode)
+                )));
+            }
+        });
+    }
+
+    fn render_yolo_confirmation_dialog(&mut self, ctx: &egui::Context) {
+        if !self.pending_yolo_dialog {
+            return;
+        }
+        let decision = confirm_modal(
+            ctx,
+            "yolo_confirmation",
+            "Confirmar \"Sem perguntas\"",
+            "Neste modo o agente executa tudo sem pedir permissão, inclusive comandos no terminal.",
+            "Confirmar e ativar",
+            warn_amber(),
+        );
+        if let Some(confirmed) = decision {
+            self.pending_yolo_dialog = false;
+            if confirmed {
+                let prev = std::mem::replace(&mut self.approval_mode, "yolo".to_string());
+                self.send_approval_mode(prev);
+            }
+        }
+    }
+
     fn render_act_confirmation_dialog(&mut self, ctx: &egui::Context) {
         if !self.pending_act_dialog {
             return;
@@ -2579,20 +2496,21 @@ fn confirm_modal(
         ui.label(body);
         ui.add_space(12.0);
         let mut decision: Option<bool> = None;
-        ui.horizontal(|ui| {
-            let cancel = ui.button("Cancelar");
+        // Botoes alinhados a direita, com 8 px entre eles (o espacamento entre
+        // itens da linha). Em right_to_left o primeiro a entrar fica mais a direita.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let confirm =
+                egui::Button::new(egui::RichText::new(confirm_label).color(bg_root()).strong())
+                    .fill(confirm_fill);
+            if ui.add(confirm).clicked() {
+                decision = Some(true);
+            }
+            let cancel = ui.add(secondary_button("Cancelar"));
             if ui.memory(|m| m.focused().is_none()) {
                 cancel.request_focus();
             }
             if cancel.clicked() {
                 decision = Some(false);
-            }
-            let confirm = egui::Button::new(
-                egui::RichText::new(confirm_label).color(bg_root()).strong(),
-            )
-            .fill(confirm_fill);
-            if ui.add(confirm).clicked() {
-                decision = Some(true);
             }
         });
         decision
@@ -2613,7 +2531,11 @@ impl eframe::App for MuseCoworkApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_async_messages();
-        if self.retries > 0 && self.connected_at.is_some_and(|t| t.elapsed() >= STABLE_HOST) {
+        if self.retries > 0
+            && self
+                .connected_at
+                .is_some_and(|t| t.elapsed() >= STABLE_HOST)
+        {
             self.retries = 0;
         }
         // Borda azul pulsando enquanto o agente usa a tela (a tarefa de fundo confere o arquivo).
@@ -2648,11 +2570,42 @@ impl eframe::App for MuseCoworkApp {
 
         // Atalho global Esc -> turn/interrupt
         // Com Configuracoes aberta, Esc a fecha em vez de interromper o turno.
-        if !self.pending_act_dialog && !self.pending_kill_dialog && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.pending_act_dialog
+            && !self.pending_yolo_dialog
+            && !self.pending_kill_dialog
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
             if self.settings_open {
                 self.settings_open = false;
             } else {
                 self.trigger_interrupt();
+            }
+        }
+
+        // Atalhos de IDE. Nao disparam com Configuracoes ou dialogo de
+        // confirmacao abertos, para nao agir por tras do que esta na tela.
+        // `modifiers.command` e o Ctrl no Windows/Linux (Cmd no Mac).
+        if !self.pending_act_dialog
+            && !self.pending_yolo_dialog
+            && !self.pending_kill_dialog
+            && !self.settings_open
+            && ctx.input(|i| i.modifiers.command)
+        {
+            // Ctrl+N: mesma condicao do botao "+ Nova sessão" (projeto
+            // selecionado e host conectado a esse workspace).
+            if ctx.input(|i| i.key_pressed(egui::Key::N)) {
+                let connected = self.host.as_ref().is_some_and(|h| h.is_alive());
+                if self.selected_project.is_some()
+                    && self.host_workspace == self.selected_project
+                    && connected
+                {
+                    self.start_new_session();
+                }
+            }
+            // Ctrl+K: foca a busca de sessões (o foco é pedido em
+            // `render_sidebar_body`, pelo id estável do campo).
+            if ctx.input(|i| i.key_pressed(egui::Key::K)) {
+                self.focus_session_search = true;
             }
         }
 
@@ -2668,7 +2621,13 @@ impl eframe::App for MuseCoworkApp {
         ctx.request_repaint_after(interval);
 
         if self.active_session_id != self.draft_for {
-            swap_draft(&mut self.drafts, self.draft_for.as_deref(), self.active_session_id.as_deref(), &mut self.composer_text, &mut self.attachments);
+            swap_draft(
+                &mut self.drafts,
+                self.draft_for.as_deref(),
+                self.active_session_id.as_deref(),
+                &mut self.composer_text,
+                &mut self.attachments,
+            );
             self.draft_for = self.active_session_id.clone();
         }
         self.refresh_models();
@@ -2681,113 +2640,216 @@ impl eframe::App for MuseCoworkApp {
         self.render_sidebar(ctx);
         self.render_center(ctx);
         self.render_act_confirmation_dialog(ctx);
+        self.render_yolo_confirmation_dialog(ctx);
         self.render_kill_confirmation_dialog(ctx);
     }
 }
 
-/// Botao redondo de enviar (seta) ou parar (quadrado), no formato do app de
-/// referencia: circulo pintado a mao para nao depender de glifos da fonte.
-fn round_action_button(
+/// Fontes de sistema em peso regular (400), mais legiveis que a Ubuntu-Light que o egui traz.
+/// Nao vao embutidas no programa (licenca): so se carrega a que existir; sem nenhuma, fica a do egui.
+fn system_font_candidates() -> Vec<std::path::PathBuf> {
+    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
+    vec![
+        std::path::Path::new(&windir).join("Fonts").join("segoeui.ttf"),
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf".into(),
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into(),
+    ]
+}
+
+fn install_system_font(ctx: &egui::Context) {
+    let Some(bytes) = system_font_candidates()
+        .iter()
+        .find_map(|p| std::fs::read(p).ok())
+    else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "sistema".to_string(),
+        Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    // Na frente da lista: o que a fonte nao tiver (setas, emoji) cai nas fontes do egui.
+    if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        list.insert(0, "sistema".to_string());
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// Seletor de modelo (texto + seta, sem borda). `row_cy` e o meio vertical da linha onde ele fica; o
+/// chip encosta na direita da area livre de `ui`. Devolve o modelo escolhido neste quadro.
+fn model_chip(
+    ui: &mut egui::Ui,
+    models: &[ModelChoice],
+    enabled: bool,
+    row_cy: f32,
+) -> Option<ModelChoice> {
+    let mut chosen_model: Option<ModelChoice> = None;
+    let current = models
+        .iter()
+        .find(|m| m.active)
+        .map(|m| m.label.clone())
+        .unwrap_or_else(|| "Modelo".to_string());
+    // O chip abraca o rotulo: mede o texto e soma seta + respiro.
+    let label_size = ui.ctx().fonts(|fonts| {
+        fonts
+            .layout_no_wrap(
+                current.clone(),
+                egui::TextStyle::Small.resolve(ui.style()),
+                egui::Color32::TRANSPARENT,
+            )
+            .size()
+    });
+    let (label_w, label_h) = (label_size.x, label_size.y);
+    // Espacamento do chip fixado aqui e dentro do ComboBox: a mesma conta
+    // dimensiona o retangulo e o botao, e o texto cai no centro da linha.
+    let chip_pad = egui::vec2(16.0, 8.0);
+    let chip_w = (label_w
+        + ui.spacing().icon_width
+        + ui.spacing().icon_spacing
+        + 2.0 * chip_pad.x
+        + 6.0)
+        .clamp(72.0, 280.0);
+    ui.add_enabled_ui(enabled, |ui| {
+        // Chip sem borda, como no app de referencia: so texto + seta. O ComboBox
+        // se posiciona no topo da area livre; a celula com a altura dele deixa a
+        // linha centralizar, na mesma altura do clipe e do botao de enviar.
+        let chip_h = label_h + 2.0 * chip_pad.y;
+        let chip_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                ui.available_rect_before_wrap().right()
+                    - chip_w
+                    - chip_pad.x,
+                row_cy - chip_h / 2.0,
+            ),
+            egui::vec2(chip_w + chip_pad.x, chip_h),
+        );
+        ui.allocate_new_ui(
+            egui::UiBuilder::new().max_rect(chip_rect),
+            |ui| {
+            ui.spacing_mut().button_padding = chip_pad;
+            ui.spacing_mut().interact_size.y = chip_h;
+            {
+                let v = ui.visuals_mut();
+                for w in [
+                    &mut v.widgets.inactive,
+                    &mut v.widgets.hovered,
+                    &mut v.widgets.active,
+                    &mut v.widgets.open,
+                ] {
+                    w.bg_fill = egui::Color32::TRANSPARENT;
+                    w.weak_bg_fill = egui::Color32::TRANSPARENT;
+                    w.bg_stroke = egui::Stroke::NONE;
+                }
+                v.widgets.hovered.bg_fill = hover_fill();
+                v.widgets.active.bg_fill = press_fill();
+                v.widgets.open.bg_fill = press_fill();
+            }
+            egui::ComboBox::from_id_salt("model_combo")
+                .selected_text(egui::RichText::new(&current).small())
+                .width(chip_w)
+                .height(36.0)
+                .show_ui(ui, |ui| {
+                    for m in models {
+                        if ui.selectable_label(m.active, &m.label).clicked()
+                            && !m.active
+                        {
+                            chosen_model = Some(m.clone());
+                        }
+                    }
+                })
+                .response
+                .on_disabled_hover_text(
+                    "Disponível com uma sessão aberta, sem turno em andamento e com a lista de modelos carregada.",
+                )
+        });
+    });
+    chosen_model
+}
+
+/// Botao de icone 32x32, raio 8 (skill ui_design_system): enviar (triangulo)
+/// ou parar (quadrado), desenhados a mao para nao depender de glifos da fonte.
+/// Os glifos tem 18 px, o tamanho de icone de botao da skill.
+fn icon_action_button(
     ui: &mut egui::Ui,
     enabled: bool,
     stop: bool,
     fill: egui::Color32,
 ) -> egui::Response {
-    let d = 38.0;
+    let d = 32.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(d, d), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let c = rect.center();
-        let r = d / 2.0 - 1.0;
         let bg = if enabled {
             fill
         } else {
             ui.visuals().widgets.inactive.weak_bg_fill
         };
-        ui.painter().circle_filled(c, r, bg);
+        ui.painter().rect_filled(rect, 8.0, bg);
         let fg = if enabled {
             bg_root()
         } else {
             ui.visuals().weak_text_color()
         };
         if stop {
-            ui.painter()
-                .rect_filled(egui::Rect::from_center_size(c, egui::vec2(15.0, 15.0)), 2.0, fg);
+            // Quadrado de 16 px: o raio 2 e detalhe do glifo, nao do botao
+            // (com raio 8 ele viraria um circulo e deixaria de ser um quadrado).
+            ui.painter().rect_filled(
+                egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0)),
+                2.0,
+                fg,
+            );
         } else {
             ui.painter().add(egui::Shape::convex_polygon(
                 vec![
-                    egui::pos2(c.x, c.y - 6.75),
-                    egui::pos2(c.x + 7.0, c.y + 6.75),
-                    egui::pos2(c.x, c.y + 2.75),
-                    egui::pos2(c.x - 7.0, c.y + 6.75),
+                    egui::pos2(c.x, c.y - 9.0),
+                    egui::pos2(c.x + 9.0, c.y + 9.0),
+                    egui::pos2(c.x, c.y + 3.5),
+                    egui::pos2(c.x - 9.0, c.y + 9.0),
                 ],
                 fg,
                 egui::Stroke::NONE,
             ));
         }
         if enabled && resp.hovered() {
-            ui.painter().circle_stroke(
-                c,
-                r + 1.5,
-                egui::Stroke::new(1.5_f32, ui.visuals().widgets.hovered.bg_stroke.color),
+            ui.painter().rect_stroke(
+                rect,
+                8.0,
+                egui::Stroke::new(1.0_f32, ui.visuals().widgets.hovered.bg_stroke.color),
+                egui::epaint::StrokeKind::Outside,
             );
         }
     }
     resp
 }
 
-/// Clipe de papel desenhado a mao (pontos) para o botao Anexar,
-/// sem depender de glifos da fonte.
+/// Clipe de papel de ferro (o classico, de arame dobrado em tres voltas) desenhado em pontos,
+/// sem depender de glifos da fonte. Um unico fio: tres "U" encaixados, inclinado como nos icones de anexo.
 fn paint_paperclip(painter: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
-    let hw = 5.2_f32;
-    let (top, bottom) = (c.y - 6.7, c.y + 6.7);
-    let r = 5.2_f32;
-    // Cada fio e uma polilinha; os pontos sao adensados para o traco ficar continuo.
-    let mut wires: Vec<Vec<egui::Pos2>> = Vec::new();
-    let mut outline = Vec::new();
-    let corners = [
-        (c.x + hw - r, top + r, 270.0_f32, 360.0_f32),
-        (c.x + hw - r, bottom - r, 0.0_f32, 90.0_f32),
-        (c.x - hw + r, bottom - r, 90.0_f32, 180.0_f32),
-        (c.x - hw + r, top + r, 180.0_f32, 270.0_f32),
-    ];
-    for (cx, cy, a0, a1) in corners {
-        for i in 0..=10 {
-            let a = (a0 + (a1 - a0) * i as f32 / 10.0).to_radians();
-            outline.push(egui::pos2(cx + r * a.cos(), cy + r * a.sin()));
+    // Meia volta de raio `r` em torno de `(cx, cy)`, de `from` ate `to` graus (y para baixo).
+    fn arc(path: &mut Vec<(f32, f32)>, cx: f32, cy: f32, r: f32, from: f32, to: f32) {
+        for i in 0..=12 {
+            let a = (from + (to - from) * i as f32 / 12.0).to_radians();
+            path.push((cx + r * a.cos(), cy + r * a.sin()));
         }
     }
-    wires.push(outline);
-    wires.push(vec![
-        egui::pos2(c.x, top + 3.4),
-        egui::pos2(c.x, bottom - 2.3),
-    ]);
-    let mut hook = Vec::new();
-    for i in 0..=8 {
-        let a = (0.0_f32 + 180.0 * i as f32 / 8.0).to_radians();
-        hook.push(egui::pos2(c.x - 2.5 + 2.5 * a.cos(), bottom - 2.3 + 2.5 * a.sin()));
-    }
-    wires.push(hook);
-    for wire in wires {
-        let mut prev: Option<egui::Pos2> = None;
-        for &p in &wire {
-            if let Some(a) = prev {
-                let dist = a.distance(p);
-                let n = (dist / 1.0).ceil() as usize;
-                for i in 0..n {
-                    let t = i as f32 / n as f32;
-                    painter.circle_filled(
-                        egui::pos2(a.x + (p.x - a.x) * t, a.y + (p.y - a.y) * t),
-                        1.1,
-                        color,
-                    );
-                }
-            }
-            prev = Some(p);
-        }
-        if let Some(last) = wire.last() {
-            painter.circle_filled(*last, 1.1, color);
-        }
-    }
+    // Quatro hastes verticais em x = 1, -1, 3, -3, ligadas por tres curvas.
+    let mut path: Vec<(f32, f32)> = vec![(1.0, 3.5), (1.0, -5.0)];
+    arc(&mut path, 0.0, -5.0, 1.0, 0.0, -180.0); // capa de cima, menor
+    path.push((-1.0, 5.5));
+    arc(&mut path, 1.0, 5.5, 2.0, 180.0, 0.0); // capa de baixo
+    path.push((3.0, -6.0));
+    arc(&mut path, 0.0, -6.0, 3.0, 0.0, -180.0); // capa de cima, maior
+    path.push((-3.0, 2.0));
+    // Inclinado 40 graus, centrado no ponto; escala 1,15 para ter a altura da seta de enviar.
+    let (sin, cos) = (-40.0_f32).to_radians().sin_cos();
+    let points: Vec<egui::Pos2> = path
+        .iter()
+        .map(|&(x, y)| {
+            let (x, y) = (x * 1.15, (y + 0.5) * 1.15);
+            egui::pos2(c.x + x * cos - y * sin, c.y + x * sin + y * cos)
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, egui::Stroke::new(1.4_f32, color)));
 }
 
 /// Nomes para o usuario; os valores do protocolo (ask/workspace/yolo) ficam por baixo.
@@ -2821,54 +2883,40 @@ fn status_dot(ui: &mut egui::Ui, on: bool) {
     ui.painter().circle_filled(rect.center(), 4.0, color);
 }
 
-/// Ultimo componente do caminho, para nao mostrar a pasta inteira na barra lateral.
-/// Faixa de dia de uma sessao na barra lateral, no fuso local do usuario.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DayBucket {
-    Today,
-    Yesterday,
-    Earlier,
+/// Tira da lista as sessoes que o usuario ocultou ("Remover da lista").
+fn apply_hidden_filter(sessions: &mut Vec<SessionInfo>, hidden: &[String]) {
+    sessions.retain(|s| !hidden.contains(&s.session_id));
 }
 
-impl DayBucket {
-    const ALL: [DayBucket; 3] = [DayBucket::Today, DayBucket::Yesterday, DayBucket::Earlier];
-
-    fn label(self) -> &'static str {
-        match self {
-            DayBucket::Today => "Hoje",
-            DayBucket::Yesterday => "Ontem",
-            DayBucket::Earlier => "Anteriores",
-        }
+/// Titulo da linha na barra lateral: so a primeira linha, no maximo 50 caracteres.
+fn session_row_title(title: &str) -> String {
+    let first = title.lines().next().unwrap_or("").trim();
+    if first.is_empty() {
+        return "Sessão".to_string();
     }
+    truncate_summary(first, 50)
 }
 
-/// `updated_at` e RFC 3339 em UTC; o dia vale no fuso de `now` (as 21h no Brasil o UTC ja e
-/// o dia seguinte). Sem data (sessao recem-criada) conta como hoje.
-fn day_bucket(updated_at: Option<&str>, now: chrono::DateTime<chrono::FixedOffset>) -> DayBucket {
-    let Some(ts) = updated_at.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else {
-        return DayBucket::Today;
-    };
-    let day = ts.with_timezone(now.offset()).date_naive();
-    match (now.date_naive() - day).num_days() {
-        d if d <= 0 => DayBucket::Today,
-        1 => DayBucket::Yesterday,
-        _ => DayBucket::Earlier,
-    }
+/// Sessoes de um projeto na barra lateral.
+struct ProjectGroup<'a> {
+    name: String,
+    /// Pasta do projeto como o host a informou (`None` = sessoes sem projeto).
+    root: Option<String>,
+    sessions: Vec<&'a SessionInfo>,
 }
 
-/// Sessoes de um dia, repartidas por projeto na ordem em que aparecem.
-struct DayGroup<'a> {
-    bucket: DayBucket,
-    projects: Vec<(String, Vec<&'a SessionInfo>)>,
+/// Mesma pasta, ignorando maiusculas, `\` x `/` e barra final.
+fn root_key(path: &str) -> String {
+    path.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
-/// Filtra por titulo, ordena da mais recente para a mais antiga e agrupa por dia e projeto.
-/// So devolve os dias que tem sessoes.
+/// Filtra por titulo, ordena da mais recente para a mais antiga e agrupa por projeto. O projeto
+/// escolhido vem primeiro; os outros, pelo que teve sessao mais recente. So devolve projetos com sessoes.
 fn group_sessions<'a>(
     sessions: &'a [SessionInfo],
     query: &str,
-    now: chrono::DateTime<chrono::FixedOffset>,
-) -> Vec<DayGroup<'a>> {
+    chosen: Option<&str>,
+) -> Vec<ProjectGroup<'a>> {
     let query = query.trim().to_lowercase();
     let mut shown: Vec<&SessionInfo> = sessions
         .iter()
@@ -2879,35 +2927,26 @@ fn group_sessions<'a>(
         let key = |s: &SessionInfo| s.updated_at.clone().unwrap_or_else(|| "9".to_string());
         key(b).cmp(&key(a))
     });
-    DayBucket::ALL
-        .into_iter()
-        .filter_map(|bucket| {
-            let mut projects: Vec<(String, Vec<&SessionInfo>)> = Vec::new();
-            for s in shown.iter().filter(|s| day_bucket(s.updated_at.as_deref(), now) == bucket) {
-                let name = s
-                    .workspace_root
-                    .as_deref()
-                    .map(project_name)
-                    .unwrap_or_else(|| "Sem projeto".to_string());
-                match projects.iter_mut().find(|(n, _)| *n == name) {
-                    Some((_, list)) => list.push(s),
-                    None => projects.push((name, vec![s])),
-                }
-            }
-            (!projects.is_empty()).then_some(DayGroup { bucket, projects })
-        })
-        .collect()
-}
-
-/// Por quanto tempo depois da ultima ferramenta o agente ainda conta como "usando a tela".
-/// Tentativas seguidas de reconectar o host sozinho (espera 2 s, 4 s, 8 s, ...).
-const MAX_RECONNECTS: u32 = 5;
-/// Host de pe por este tempo conta como estavel: so entao o contador de falhas volta a zero.
-const STABLE_HOST: Duration = Duration::from_secs(30);
-
-/// Espera antes da tentativa `retries` (2 s, 4 s, 8 s...); `None` quando o limite acabou.
-fn reconnect_delay(retries: u32) -> Option<Duration> {
-    (retries < MAX_RECONNECTS).then(|| Duration::from_secs(2u64 << retries))
+    let mut groups: Vec<(String, ProjectGroup<'a>)> = Vec::new();
+    for s in shown {
+        let root = s.workspace_root.as_deref();
+        let key = root.map(root_key).unwrap_or_default();
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, g)) => g.sessions.push(s),
+            None => groups.push((
+                key,
+                ProjectGroup {
+                    name: root.map_or_else(|| "Sem projeto".to_string(), project_name),
+                    root: root.map(str::to_string),
+                    sessions: vec![s],
+                },
+            )),
+        }
+    }
+    // Ordenacao estavel: so o escolhido sobe; o resto fica na ordem da sessao mais recente.
+    let chosen = chosen.map(root_key);
+    groups.sort_by_key(|(k, _)| chosen.as_deref() != Some(k.as_str()));
+    groups.into_iter().map(|(_, g)| g).collect()
 }
 
 fn project_name(path: &str) -> String {
@@ -2918,72 +2957,52 @@ fn project_name(path: &str) -> String {
         .to_string()
 }
 
-fn apply_theme(ctx: &egui::Context, dark: bool) {
-    DARK_THEME.store(dark, Ordering::Relaxed);
-    let mut visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    visuals.panel_fill = bg_panel();
-    visuals.window_fill = bg_elevated();
-    visuals.window_stroke = egui::Stroke::new(1.0_f32, border_subtle());
-    visuals.extreme_bg_color = bg_root();
-    visuals.faint_bg_color = bg_panel();
-    visuals.override_text_color = Some(text_primary());
-    visuals.hyperlink_color = accent_ink();
-    visuals.selection.bg_fill = press_fill();
-    visuals.selection.stroke = egui::Stroke::new(2.0_f32, accent_ink());
-    visuals.widgets.noninteractive.bg_fill = bg_panel();
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border_subtle());
-    visuals.widgets.inactive.bg_fill = bg_elevated();
-    visuals.widgets.inactive.weak_bg_fill = bg_elevated();
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border_control());
-    visuals.widgets.hovered.bg_fill = hover_fill();
-    visuals.widgets.hovered.weak_bg_fill = hover_fill();
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent_ink());
-    visuals.widgets.active.bg_fill = press_fill();
-    visuals.widgets.active.weak_bg_fill = press_fill();
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent_ink());
-    visuals.window_corner_radius = egui::CornerRadius::same(12);
-    for w in [
-        &mut visuals.widgets.inactive,
-        &mut visuals.widgets.hovered,
-        &mut visuals.widgets.active,
-    ] {
-        w.corner_radius = egui::CornerRadius::same(8);
-    }
-    // Janelas e menus flutuam sobre a pagina: sombra suave (mais forte no escuro) separa as camadas.
-    let shadow_alpha = if dark { 110 } else { 22 };
-    let shadow = egui::Shadow {
-        offset: [0, 8],
-        blur: 24,
-        spread: 0,
-        color: egui::Color32::from_black_alpha(shadow_alpha),
+/// Frase do cartao de aprovacao: ferramentas de tela em linguagem simples, as outras pelo nome.
+fn approval_title(tool_name: &str) -> String {
+    let action = match tool_name.strip_prefix("mcp__muse_cowork_screen__") {
+        Some("take_screenshot") => "ver a tela",
+        Some("mouse_click") => "clicar com o mouse",
+        Some("type_text") => "digitar um texto",
+        Some("key_press") => "apertar uma tecla",
+        Some("mouse_scroll") => "rolar a tela",
+        Some("mouse_drag") => "arrastar com o mouse",
+        Some("zoom") => "ampliar uma parte da tela",
+        Some("wait") => "esperar a tela assentar",
+        Some("test_start") => "abrir um teste de tela",
+        Some("test_step") => "registrar um passo do teste",
+        Some("test_result") => "registrar o resultado de um passo",
+        Some("test_finish") => "encerrar o teste de tela",
+        _ => return format!("Aprovação necessária: {tool_name}"),
     };
-    visuals.window_shadow = shadow;
-    visuals.popup_shadow = shadow;
-    visuals.menu_corner_radius = egui::CornerRadius::same(10);
-    ctx.set_visuals(visuals);
-    // Escala propria: o padrao do egui tem texto "small" de 9 px, pequeno demais para ler.
-    ctx.style_mut(|style| {
-        use egui::{FontFamily::{Monospace, Proportional}, FontId, TextStyle};
-        style.text_styles = [
-            (TextStyle::Heading, FontId::new(18.0, Proportional)),
-            (TextStyle::Body, FontId::new(14.0, Proportional)),
-            (TextStyle::Button, FontId::new(14.0, Proportional)),
-            (TextStyle::Small, FontId::new(12.0, Proportional)),
-            (TextStyle::Monospace, FontId::new(13.0, Monospace)),
-        ]
-        .into();
-        // Respiro proprio: o padrao do egui deixa botoes apertados e janelas/menus
-        // colados nas bordas.
-        style.spacing.button_padding = egui::vec2(12.0, 8.0);
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.window_margin = egui::Margin::same(16);
-        style.spacing.menu_margin = egui::Margin::same(8);
-        style.spacing.indent = 20.0;
-    });
+    format!("O agente quer {action}")
 }
+
+/// Escolha para aprovar sozinho as ferramentas do nosso Computer Use, so ate onde o nivel que o
+/// usuario escolheu permite: "Observar" aprova captura, ampliar e esperar, "Observar e agir" aprova todas
+/// (o servidor continua barrando a cada chamada o que o nivel nao permite). Prefere lembrar a
+/// escolha, para nao perguntar de novo a cada sessao. Cartao com erro ou com decisao em voo fica
+/// para o usuario: sem isso um erro repetiria o pedido sem parar.
+fn auto_approve_choice(card: &ApprovalCard, level: SafetyLevel) -> Option<String> {
+    let tool = card.tool_name.strip_prefix("mcp__muse_cowork_screen__")?;
+    let allowed = match level {
+        SafetyLevel::Off => false,
+        SafetyLevel::ObserveOnly => matches!(tool, "take_screenshot" | "zoom" | "wait"),
+        SafetyLevel::ObserveAndAct => true,
+    };
+    if !allowed || card.busy || card.deciding || card.error.is_some() {
+        return None;
+    }
+    ["localPersistent", "session", "once"].iter().find_map(|scope| {
+        card.choices
+            .iter()
+            .find(|c| c.scope.as_deref() == Some(scope))
+            .map(|c| c.choice_id.clone())
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::ui::config::safe_start_level;
+    use crate::protocol::muse_rpc::ApprovalChoice;
 
     #[test]
     fn screen_mcp_servers_points_at_this_windows_level_file() {
@@ -2995,7 +3014,6 @@ mod tests {
         assert_eq!(v["muse-cowork-screen"]["transport"], "stdio");
     }
 
-
     #[test]
     fn reconnect_delay_grows_and_gives_up_after_the_limit() {
         use std::time::Duration;
@@ -3004,7 +3022,6 @@ mod tests {
         assert_eq!(super::reconnect_delay(4), Some(Duration::from_secs(32)));
         assert_eq!(super::reconnect_delay(super::MAX_RECONNECTS), None);
     }
-
 
     use super::*;
 
@@ -3035,11 +3052,14 @@ mod tests {
         match load_attachment(&png).unwrap().kind {
             AttachKind::Image { media_type, base64 } => {
                 assert_eq!(media_type, "image/png");
-                assert_eq!(base64, "AQID");
+                assert_eq!(base64.as_str(), "AQID");
             }
             other => panic!("esperava imagem, veio {other:?}"),
         }
-        assert!(matches!(load_attachment(&doc).unwrap().kind, AttachKind::Path(_)));
+        assert!(matches!(
+            load_attachment(&doc).unwrap().kind,
+            AttachKind::Path(_)
+        ));
         let empty = dir.join("vazio.png");
         std::fs::write(&empty, []).unwrap();
         assert!(load_attachment(&empty).is_err());
@@ -3066,7 +3086,10 @@ mod tests {
     fn failed_approval_switch_restores_the_previous_mode() {
         assert_eq!(reverted_approval_mode("yolo", "yolo", "ask"), "ask");
         // Usuario mudou de novo enquanto o host respondia: mantem a escolha nova.
-        assert_eq!(reverted_approval_mode("workspace", "yolo", "ask"), "workspace");
+        assert_eq!(
+            reverted_approval_mode("workspace", "yolo", "ask"),
+            "workspace"
+        );
     }
 
     #[test]
@@ -3091,7 +3114,10 @@ mod tests {
 
     #[test]
     fn drafts_follow_their_own_session() {
-        let att = || Attachment { name: "a.png".into(), kind: AttachKind::Path("a.png".into()) };
+        let att = || Attachment {
+            name: "a.png".into(),
+            kind: AttachKind::Path("a.png".into()),
+        };
         let mut drafts = Drafts::new();
         let (mut text, mut atts) = ("rascunho A".to_string(), vec![att()]);
         // A -> B: o rascunho de A fica guardado e o campo de B comeca vazio.
@@ -3109,14 +3135,21 @@ mod tests {
     #[test]
     fn user_bubble_keeps_every_line_and_lists_attachments() {
         assert_eq!(user_bubble_text("a\nb", &[]), "a\nb");
-        assert_eq!(user_bubble_text("a\nb", &["x.png", "n.pdf"]), "a\nb\n[anexos: x.png, n.pdf]");
+        assert_eq!(
+            user_bubble_text("a\nb", &["x.png", "n.pdf"]),
+            "a\nb\n[anexos: x.png, n.pdf]"
+        );
     }
 
     #[test]
     fn failed_send_restores_draft_only_into_an_empty_composer() {
         let draft = || SentDraft {
             text: "oi".into(),
-            attachments: vec![Attachment { name: "a.png".into(), kind: AttachKind::Path("a.png".into()) }],
+            bubble: "oi".into(),
+            attachments: vec![Attachment {
+                name: "a.png".into(),
+                kind: AttachKind::Path("a.png".into()),
+            }],
         };
         let (mut text, mut atts) = (String::new(), Vec::new());
         assert!(restore_draft(&mut text, &mut atts, draft()));
@@ -3132,7 +3165,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("muse-big-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let big = dir.join("grande.png");
-        std::fs::write(&big, vec![0u8; crate::protocol::muse_rpc::MAX_TURN_IMAGE_BYTES + 1]).unwrap();
+        std::fs::write(
+            &big,
+            vec![0u8; crate::protocol::muse_rpc::MAX_TURN_IMAGE_BYTES + 1],
+        )
+        .unwrap();
         assert!(load_attachment(&big).unwrap_err().contains("5 MB"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3165,7 +3202,12 @@ mod tests {
             choices,
             updated: upd,
         };
-        let c = ApprovalChoice { choice_id: "allow".into(), label: "P".into(), decision: None, scope: None };
+        let c = ApprovalChoice {
+            choice_id: "allow".into(),
+            label: "P".into(),
+            decision: None,
+            scope: None,
+        };
         s.apply(ev("r1", vec![c], false));
         s.apply(ev("r2", vec![], true));
         assert_eq!(s.approvals[0].choices.len(), 1);
@@ -3176,17 +3218,40 @@ mod tests {
         let read = json!({"history":{"items":[
             {"kind":"userMessage","text":"oi"},
             {"kind":"agentMessage","itemId":"i1","content":[{"text":"ola"}]},
-            {"kind":"tool","text":"x"}]}});
-        assert_eq!(history_entries(&read).len(), 2);
+            {"kind":"tool","itemId":"t1","text":"x"}]}});
+        let entries = history_entries(&read);
+        assert_eq!(entries.len(), 3);
+        // A ferramenta antiga volta como entrada fechada, sem saida a carregar.
+        assert!(matches!(
+            &entries[2],
+            ChatEntry::Tool {
+                item_id,
+                text,
+                output_ref: None,
+                has_more: false,
+                ..
+            } if item_id == "t1" && text == "x"
+        ));
     }
 
     #[test]
     fn tool_chunk_replaces_delta_prefix() {
         let mut s = ChatState::default();
-        s.entries_by_session.insert("s".into(), vec![ChatEntry::Tool {
-            item_id: "i".into(), text: "abc".into(), output_ref: Some("o".into()), loaded_bytes: 0, has_more: true }]);
+        s.entries_by_session.insert(
+            "s".into(),
+            vec![ChatEntry::Tool {
+                item_id: "i".into(),
+                text: "abc".into(),
+                output_ref: Some("o".into()),
+                loaded_bytes: 0,
+                has_more: true,
+            }],
+        );
         s.append_tool_chunk("s", "i", "abcdef", 6, false);
-        match &s.entries_by_session["s"][0] { ChatEntry::Tool { text, .. } => assert_eq!(text, "abcdef"), _ => panic!() }
+        match &s.entries_by_session["s"][0] {
+            ChatEntry::Tool { text, .. } => assert_eq!(text, "abcdef"),
+            _ => panic!(),
+        }
     }
 
     #[test]
@@ -3209,10 +3274,68 @@ mod tests {
     }
 
     #[test]
-    fn saved_act_level_does_not_survive_restart() {
-        assert_eq!(safe_start_level(SafetyLevel::ObserveAndAct), SafetyLevel::ObserveOnly);
-        assert_eq!(safe_start_level(SafetyLevel::Off), SafetyLevel::Off);
-        assert_eq!(safe_start_level(SafetyLevel::ObserveOnly), SafetyLevel::ObserveOnly);
+    fn hidden_sessions_leave_the_list_and_titles_fit_one_line() {
+        let mk = |id: &str| SessionInfo {
+            session_id: id.into(),
+            title: "t".into(),
+            status: String::new(),
+            running: false,
+            approval_mode: None,
+            model: None,
+            workspace_root: None,
+            updated_at: None,
+        };
+        let mut v = vec![mk("a"), mk("b")];
+        super::apply_hidden_filter(&mut v, &["a".to_string()]);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].session_id, "b");
+        assert_eq!(super::session_row_title("primeira
+segunda"), "primeira");
+        assert!(super::session_row_title(&"x".repeat(80)).chars().count() <= 51);
+        assert_eq!(super::session_row_title("  
+"), "Sessão");
+    }
+
+    #[test]
+    fn auto_approve_only_own_tools_in_act_level() {
+        use super::{auto_approve_choice, ApprovalCard};
+        let ch = |id: &str, scope: &str| ApprovalChoice {
+            choice_id: id.into(),
+            label: id.into(),
+            decision: None,
+            scope: Some(scope.into()),
+        };
+        let card = |tool: &str, choices: Vec<ApprovalChoice>| ApprovalCard {
+            session_id: "s".into(),
+            approval_id: "a".into(),
+            requirement_id: serde_json::json!(1),
+            tool_name: tool.into(),
+            summary: String::new(),
+            choices,
+            error: None,
+            busy: false,
+            deciding: false,
+        };
+        let all = vec![ch("o", "once"), ch("s", "session"), ch("a", "localPersistent")];
+        let tool = "mcp__muse_cowork_screen__mouse_click";
+        let act = SafetyLevel::ObserveAndAct;
+        assert_eq!(auto_approve_choice(&card(tool, all.clone()), act).as_deref(), Some("a"));
+        assert_eq!(auto_approve_choice(&card(tool, all[..2].to_vec()), act).as_deref(), Some("s"));
+        assert_eq!(auto_approve_choice(&card(tool, all[..1].to_vec()), act).as_deref(), Some("o"));
+        // Observar: so a captura de tela; agir continua com o usuario.
+        let observe = SafetyLevel::ObserveOnly;
+        assert!(auto_approve_choice(&card(tool, all.clone()), observe).is_none());
+        let shot = "mcp__muse_cowork_screen__take_screenshot";
+        assert!(auto_approve_choice(&card(shot, all.clone()), observe).is_some());
+        assert!(auto_approve_choice(&card(shot, all.clone()), SafetyLevel::Off).is_none());
+        assert!(auto_approve_choice(&card("shell_exec", all.clone()), act).is_none());
+        assert!(auto_approve_choice(&card("mcp__x_muse_cowork_screen__run", all.clone()), act).is_none());
+        let mut failed = card(tool, all.clone());
+        failed.error = Some("stale".into());
+        assert!(auto_approve_choice(&failed, act).is_none());
+        let mut inflight = card(tool, all);
+        inflight.deciding = true;
+        assert!(auto_approve_choice(&inflight, act).is_none());
     }
 
     #[test]
@@ -3235,7 +3358,9 @@ mod tests {
         let wt = worktree::create(&repo, name, &worktree_branch(name), "HEAD").unwrap();
         remove_session_worktree(&repo, &wt.to_string_lossy()).unwrap();
         assert!(!wt.exists());
-        assert!(git(&["branch", "--list", &worktree_branch(name)]).trim().is_empty());
+        assert!(git(&["branch", "--list", &worktree_branch(name)])
+            .trim()
+            .is_empty());
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -3256,7 +3381,10 @@ mod tests {
             decision: Some("allow".to_string()),
             scope: Some("session".to_string()),
         };
-        assert_eq!(format_approval_choice_label(&with_scope), "Permitir [session]");
+        assert_eq!(
+            format_approval_choice_label(&with_scope),
+            "Permitir [session]"
+        );
 
         let no_scope = ApprovalChoice {
             choice_id: "c2".to_string(),
@@ -3301,7 +3429,10 @@ mod tests {
 
         let entries = state.entries_by_session.get("s1").unwrap();
         assert_eq!(entries.len(), 2);
-        assert!(matches!(entries[0], ChatEntry::Thinking { open: false, .. }));
+        assert!(matches!(
+            entries[0],
+            ChatEntry::Thinking { open: false, .. }
+        ));
         assert_eq!(
             entries[1],
             ChatEntry::Assistant {
@@ -3353,7 +3484,11 @@ mod tests {
         assert!(!state.any_running());
     }
     fn status(session: &str, running: bool, terminal: Option<&str>) -> UiEvent {
-        UiEvent::Status { session: session.into(), running, terminal: terminal.map(Into::into) }
+        UiEvent::Status {
+            session: session.into(),
+            running,
+            terminal: terminal.map(Into::into),
+        }
     }
 
     #[test]
@@ -3365,7 +3500,9 @@ mod tests {
         state.push_user_message("s1", "oi".into());
         state.push_user_message("s2", "oi".into());
 
-        state.apply(UiEvent::HostExited { stderr_tail: vec!["boom".into()] });
+        state.apply(UiEvent::HostExited {
+            stderr_tail: vec!["boom".into()],
+        });
 
         assert!(!state.any_running());
         assert!(state.stopping_sessions.is_empty());
@@ -3404,7 +3541,13 @@ mod tests {
         });
         state.append_tool_chunk("s1", "t1", "abcdef", 6, false);
         match &state.entries_by_session["s1"][0] {
-            ChatEntry::Tool { text, output_ref, loaded_bytes, has_more, .. } => {
+            ChatEntry::Tool {
+                text,
+                output_ref,
+                loaded_bytes,
+                has_more,
+                ..
+            } => {
                 assert_eq!(text, "abcdef");
                 assert_eq!(output_ref.as_deref(), Some("ref1"));
                 assert_eq!(*loaded_bytes, 6);
@@ -3452,55 +3595,49 @@ mod tests {
         }
     }
 
-    fn brasilia_now() -> chrono::DateTime<chrono::FixedOffset> {
-        // 5 dez 2026, 23:00 em UTC-3 (= 6 dez 02:00 UTC).
-        chrono::DateTime::parse_from_rfc3339("2026-12-05T23:00:00-03:00").unwrap()
-    }
-
     #[test]
-    fn day_buckets_follow_the_local_calendar_day_not_utc() {
-        let now = brasilia_now();
-        // 02:30 UTC de 6/12 ainda e 5/12 em Brasilia: hoje.
-        assert_eq!(day_bucket(Some("2026-12-06T02:30:00Z"), now), DayBucket::Today);
-        // 02:00 UTC de 5/12 e 23:00 de 4/12 em Brasilia: ontem.
-        assert_eq!(day_bucket(Some("2026-12-05T02:00:00Z"), now), DayBucket::Yesterday);
-        assert_eq!(day_bucket(Some("2026-12-01T12:00:00Z"), now), DayBucket::Earlier);
-        // Sem data, ou data ilegivel: sessao recem-criada, conta como hoje.
-        assert_eq!(day_bucket(None, now), DayBucket::Today);
-        assert_eq!(day_bucket(Some("lixo"), now), DayBucket::Today);
-    }
-
-    #[test]
-    fn sessions_group_by_day_then_project_newest_first_and_skip_empty_days() {
+    fn sessions_group_by_project_chosen_first_newest_first() {
+        // Caminhos com `/`: `Path::file_name` so separa por `\` no Windows, e este teste roda no Linux tambem.
         let sessions = vec![
-            session("a", "antiga", "C:\\p\\Alfa", Some("2026-11-20T10:00:00Z")),
-            session("b", "hoje alfa", "C:\\p\\Alfa", Some("2026-12-05T20:00:00Z")),
-            session("c", "hoje beta", "C:\\p\\Beta", Some("2026-12-05T21:00:00Z")),
-            session("d", "hoje alfa 2", "C:\\p\\Alfa", Some("2026-12-05T22:00:00Z")),
-            session("e", "nova", "C:\\p\\Beta", None),
+            session("a", "antiga", "C:/p/Alfa", Some("2026-11-20T10:00:00Z")),
+            session("b", "alfa", "C:/p/Alfa", Some("2026-12-05T20:00:00Z")),
+            session("c", "beta", "C:/p/Beta", Some("2026-12-05T21:00:00Z")),
+            session("d", "alfa 2", "C:/p/Alfa/", Some("2026-12-05T22:00:00Z")),
+            session("e", "nova", "C:/p/Beta", None),
         ];
-        let groups = group_sessions(&sessions, "", brasilia_now());
-        assert_eq!(groups.len(), 2, "ontem nao tem sessoes e some");
-        assert_eq!(groups[0].bucket, DayBucket::Today);
-        // A sem data (e) vem primeiro; depois a mais recente.
-        let today: Vec<(&str, Vec<&str>)> = groups[0]
-            .projects
-            .iter()
-            .map(|(n, l)| (n.as_str(), l.iter().map(|s| s.session_id.as_str()).collect()))
-            .collect();
-        assert_eq!(today, vec![("Beta", vec!["e", "c"]), ("Alfa", vec!["d", "b"])]);
-        assert_eq!(groups[1].bucket, DayBucket::Earlier);
+        let ids = |g: &super::ProjectGroup| -> Vec<String> {
+            g.sessions.iter().map(|s| s.session_id.clone()).collect()
+        };
+        // Sem escolhido: pelo projeto com a sessao mais nova (a sem data, "e", e do Beta).
+        let groups = group_sessions(&sessions, "", None);
+        assert_eq!(groups.len(), 2, "a mesma pasta escrita de outro jeito e um projeto so");
+        assert_eq!(groups[0].name, "Beta");
+        assert_eq!(ids(&groups[0]), vec!["e", "c"]);
+        assert_eq!(ids(&groups[1]), vec!["d", "b", "a"]);
+        // Escolhido sobe, mesmo escrito com outras maiusculas.
+        let groups = group_sessions(&sessions, "", Some("c:/p/ALFA"));
+        assert_eq!(groups[0].name, "Alfa");
     }
 
     #[test]
     fn session_search_filters_by_title_ignoring_case() {
         let sessions = vec![
-            session("a", "Corrigir Login", "C:\\p\\Alfa", Some("2026-12-05T20:00:00Z")),
-            session("b", "outra coisa", "C:\\p\\Alfa", Some("2026-12-05T20:00:00Z")),
+            session(
+                "a",
+                "Corrigir Login",
+                "C:/p/Alfa",
+                Some("2026-12-05T20:00:00Z"),
+            ),
+            session(
+                "b",
+                "outra coisa",
+                "C:/p/Alfa",
+                Some("2026-12-05T20:00:00Z"),
+            ),
         ];
-        let groups = group_sessions(&sessions, "  login ", brasilia_now());
+        let groups = group_sessions(&sessions, "  login ", None);
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].projects[0].1.len(), 1);
-        assert!(group_sessions(&sessions, "zzz", brasilia_now()).is_empty());
+        assert_eq!(groups[0].sessions.len(), 1);
+        assert!(group_sessions(&sessions, "zzz", None).is_empty());
     }
 }

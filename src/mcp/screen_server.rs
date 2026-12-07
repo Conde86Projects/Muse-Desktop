@@ -10,12 +10,16 @@ use image::{DynamicImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::test_run::{ActionRec, Status as TestStatus, TestRun};
+
 pub const MCP_SERVER_NAME: &str = "muse-cowork-screen";
 pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_SCREENSHOT_WIDTH: u32 = 1280;
 pub const JPEG_QUALITY: u8 = 80;
 pub const MAX_TYPE_TEXT_CHARS: usize = 10_000;
+/// Teto de `wait` e do `settle_ms` das acoes.
+pub const MAX_WAIT_MS: u64 = 10_000;
 
 /// Nivel de seguranca do servidor MCP de Computer Use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -65,7 +69,9 @@ pub enum ScreenError {
 impl std::fmt::Display for ScreenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::PlatformUnsupported(m) => write!(f, "plataforma nao suportada para Computer Use: {m}"),
+            Self::PlatformUnsupported(m) => {
+                write!(f, "plataforma nao suportada para Computer Use: {m}")
+            }
             Self::CaptureFailed(m) => write!(f, "falha na captura de tela: {m}"),
             Self::InputFailed(m) => write!(f, "falha no driver de input: {m}"),
             Self::InvalidInput(m) => write!(f, "parametro invalido: {m}"),
@@ -179,7 +185,8 @@ pub fn parse_key_combo(raw: &str) -> Result<KeyCombo, ScreenError> {
 
     Ok(KeyCombo {
         modifiers,
-        key: main_key.ok_or_else(|| ScreenError::InvalidInput("tecla principal ausente".to_string()))?,
+        key: main_key
+            .ok_or_else(|| ScreenError::InvalidInput("tecla principal ausente".to_string()))?,
     })
 }
 
@@ -279,7 +286,9 @@ pub fn map_click_coordinates(
     }
 
     let Some(shot) = last_shot else {
-        return Ok((x, y));
+        return Err(ScreenError::InvalidInput(
+            "sem screenshot anterior: capture a tela antes de clicar".to_string(),
+        ));
     };
 
     if x as u32 >= shot.width || y as u32 >= shot.height {
@@ -294,8 +303,10 @@ pub fn map_click_coordinates(
     } else {
         1.0
     };
-    let rx = ((f64::from(x) * inv_scale).round() as i32).clamp(0, shot.original_width.saturating_sub(1) as i32);
-    let ry = ((f64::from(y) * inv_scale).round() as i32).clamp(0, shot.original_height.saturating_sub(1) as i32);
+    let rx = ((f64::from(x) * inv_scale).round() as i32)
+        .clamp(0, shot.original_width.saturating_sub(1) as i32);
+    let ry = ((f64::from(y) * inv_scale).round() as i32)
+        .clamp(0, shot.original_height.saturating_sub(1) as i32);
     Ok((rx, ry))
 }
 
@@ -306,13 +317,38 @@ pub trait ScreenCapture: Send {
     fn origin(&self) -> (i32, i32) {
         (0, 0)
     }
+    /// Posicao atual da janela ativa, consultada de novo no momento do clique:
+    /// a janela pode ter se movido depois da screenshot. `None` quando nao ha
+    /// como saber (ou quando o alvo nao e a janela ativa).
+    fn active_origin(&mut self) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 /// Trait de driver de mouse/teclado para permitir testes sem display.
 pub trait InputDriver: Send {
     fn mouse_click(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), ScreenError>;
-    fn type_text(&mut self, text: &str) -> Result<(), ScreenError>;
+    /// Digita o texto e devolve quantos caracteres foram digitados. Chama
+    /// `keep_going` antes de cada caractere: quando ele devolve `false` (o
+    /// usuario revogou o nivel no meio da digitacao), para e devolve o progresso.
+    fn type_text(
+        &mut self,
+        text: &str,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Result<usize, ScreenError>;
     fn key_press(&mut self, combo: &KeyCombo) -> Result<(), ScreenError>;
+    /// Duplo clique com o botao esquerdo (dois cliques rapidos no mesmo ponto).
+    fn mouse_double_click(&mut self, _x: i32, _y: i32) -> Result<(), ScreenError> {
+        Err(ScreenError::PlatformUnsupported("duplo clique nao suportado".to_string()))
+    }
+    /// Gira a roda do mouse sobre o ponto: `dy` > 0 desce, `dx` > 0 vai para a direita (em "cliques" da roda).
+    fn mouse_scroll(&mut self, _x: i32, _y: i32, _dx: i32, _dy: i32) -> Result<(), ScreenError> {
+        Err(ScreenError::PlatformUnsupported("rolagem nao suportada".to_string()))
+    }
+    /// Segura o botao esquerdo em (x1, y1), arrasta ate (x2, y2) e solta.
+    fn mouse_drag(&mut self, _x1: i32, _y1: i32, _x2: i32, _y2: i32) -> Result<(), ScreenError> {
+        Err(ScreenError::PlatformUnsupported("arrastar nao suportado".to_string()))
+    }
 }
 
 /// Implementacao real usando `xcap`.
@@ -344,13 +380,7 @@ impl ScreenCapture for XcapCapture {
                 monitor.capture_image().map_err(map_xcap_error)
             }
             CaptureTarget::ActiveWindow => {
-                let windows = xcap::Window::all().map_err(map_xcap_error)?;
-                let active = windows
-                    .iter()
-                    .find(|w| w.is_focused() && !w.is_minimized() && w.width() > 0 && w.height() > 0)
-                    .ok_or_else(|| {
-                        ScreenError::CaptureFailed("nenhuma janela ativa encontrada".to_string())
-                    })?;
+                let active = find_active_window()?;
                 self.origin = (active.x(), active.y());
                 active.capture_image().map_err(map_xcap_error)
             }
@@ -360,6 +390,21 @@ impl ScreenCapture for XcapCapture {
     fn origin(&self) -> (i32, i32) {
         self.origin
     }
+
+    fn active_origin(&mut self) -> Option<(i32, i32)> {
+        find_active_window().ok().map(|w| (w.x(), w.y()))
+    }
+}
+
+/// Janela focada atual (nao minimizada, com tamanho): usada na captura e de
+/// novo no momento do clique, porque a janela pode ter se movido depois da
+/// screenshot.
+fn find_active_window() -> Result<xcap::Window, ScreenError> {
+    let windows = xcap::Window::all().map_err(map_xcap_error)?;
+    windows
+        .into_iter()
+        .find(|w| w.is_focused() && !w.is_minimized() && w.width() > 0 && w.height() > 0)
+        .ok_or_else(|| ScreenError::CaptureFailed("nenhuma janela ativa encontrada".to_string()))
 }
 
 fn map_xcap_error(err: xcap::XCapError) -> ScreenError {
@@ -388,13 +433,80 @@ impl EnigoInputDriver {
     }
 }
 
-impl InputDriver for EnigoInputDriver {
-    fn mouse_click(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), ScreenError> {
-        use enigo::{Button, Coordinate, Direction, Mouse};
-        let mut enigo = Self::open()?;
+/// Desliza o cursor de onde ele esta ate (x, y), em passos, e espera o alvo assentar.
+fn glide_to(enigo: &mut enigo::Enigo, x: i32, y: i32) -> Result<(), ScreenError> {
+    use enigo::{Coordinate, Mouse};
+    let (sx, sy) = enigo.location().unwrap_or((x, y));
+    let steps = 12;
+    for i in 1..=steps {
+        let k = i as f32 / steps as f32;
+        // Ease-out leve: rapido no comeco, devagar chegando no alvo.
+        let e = 1.0 - (1.0 - k) * (1.0 - k);
+        let cx = sx + ((x - sx) as f32 * e) as i32;
+        let cy = sy + ((y - sy) as f32 * e) as i32;
         enigo
-            .move_mouse(x, y, Coordinate::Abs)
+            .move_mouse(cx, cy, Coordinate::Abs)
             .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    enigo
+        .move_mouse(x, y, Coordinate::Abs)
+        .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    Ok(())
+}
+
+impl InputDriver for EnigoInputDriver {
+    fn mouse_double_click(&mut self, x: i32, y: i32) -> Result<(), ScreenError> {
+        use enigo::{Button, Direction, Mouse};
+        let mut enigo = Self::open()?;
+        glide_to(&mut enigo, x, y)?;
+        for _ in 0..2 {
+            enigo
+                .button(Button::Left, Direction::Click)
+                .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        Ok(())
+    }
+
+    fn mouse_scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<(), ScreenError> {
+        use enigo::{Axis, Mouse};
+        let mut enigo = Self::open()?;
+        glide_to(&mut enigo, x, y)?;
+        if dy != 0 {
+            enigo
+                .scroll(dy, Axis::Vertical)
+                .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+        }
+        if dx != 0 {
+            enigo
+                .scroll(dx, Axis::Horizontal)
+                .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn mouse_drag(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), ScreenError> {
+        use enigo::{Button, Direction, Mouse};
+        let mut enigo = Self::open()?;
+        glide_to(&mut enigo, x1, y1)?;
+        enigo
+            .button(Button::Left, Direction::Press)
+            .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        // Solta o botao mesmo se o movimento falhar no meio: senao ele fica preso.
+        let moved = glide_to(&mut enigo, x2, y2);
+        let released = enigo
+            .button(Button::Left, Direction::Release)
+            .map_err(|e| ScreenError::InputFailed(e.to_string()));
+        moved.and(released)
+    }
+
+    fn mouse_click(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), ScreenError> {
+        use enigo::{Button, Direction, Mouse};
+        let mut enigo = Self::open()?;
+        glide_to(&mut enigo, x, y)?;
         let btn = match button {
             MouseButton::Left => Button::Left,
             MouseButton::Right => Button::Right,
@@ -406,13 +518,29 @@ impl InputDriver for EnigoInputDriver {
         Ok(())
     }
 
-    fn type_text(&mut self, text: &str) -> Result<(), ScreenError> {
+    fn type_text(&mut self, text: &str, keep_going: &dyn Fn() -> bool) -> Result<usize, ScreenError> {
         use enigo::Keyboard;
         let mut enigo = Self::open()?;
-        enigo
-            .text(text)
-            .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
-        Ok(())
+        // Digitacao humana e precisa: letra por letra, com um atraso curto,
+        // em vez de jogar o texto inteiro de uma vez. O usuario ve o texto
+        // aparecendo e o campo tem tempo de acompanhar cada tecla. Textos
+        // muito longos digitam mais rapido para nao travar o teste.
+        // `keep_going` e conferido antes de cada tecla: se o usuario revogar
+        // "Observar e agir" no meio, a digitacao para na tecla seguinte.
+        let delay_ms = if text.chars().count() > 60 { 8 } else { 30 };
+        let mut buf = [0u8; 4];
+        let mut typed = 0usize;
+        for ch in text.chars() {
+            if !keep_going() {
+                break;
+            }
+            enigo
+                .text(ch.encode_utf8(&mut buf))
+                .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            typed += 1;
+        }
+        Ok(typed)
     }
 
     fn key_press(&mut self, combo: &KeyCombo) -> Result<(), ScreenError> {
@@ -497,7 +625,12 @@ pub struct ScreenMcpServer<C: ScreenCapture, I: InputDriver> {
     capture: C,
     input: I,
     last_shot: Option<ScaledImageInfo>,
+    /// De onde veio a ultima screenshot: o clique na janela ativa reconfere a
+    /// posicao da janela, porque ela pode ter se movido depois da captura.
+    last_target: Option<CaptureTarget>,
     origin: (i32, i32),
+    /// Teste de tela em andamento (`test_start` ... `test_finish`).
+    test_run: Option<TestRun>,
 }
 
 impl ScreenMcpServer<XcapCapture, EnigoInputDriver> {
@@ -513,7 +646,9 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             capture,
             input,
             last_shot: None,
+            last_target: None,
             origin: (0, 0),
+            test_run: None,
         }
     }
 
@@ -529,7 +664,17 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
 
     /// Processa um frame JSON-RPC 2.0 e retorna a resposta (ou `None` para notificacoes).
     pub fn handle_frame(&mut self, frame: Value) -> Option<Value> {
-        let method = frame.get("method").and_then(Value::as_str)?;
+        // Sem `method` nao da para rotear; mas se ha `id`, e um request e o host
+        // ficaria esperando para sempre. Devolve erro -32600 em vez de silencio.
+        let Some(method) = frame.get("method").and_then(Value::as_str) else {
+            return frame.get("id").map(|id| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32600, "message": "invalid request: method ausente"}
+                })
+            });
+        };
         // Notificacoes nao recebem resposta
         let id = frame.get("id").cloned()?;
 
@@ -597,14 +742,23 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
     /// o Computer Use esta ligado; sem arquivo de nivel nao ha UI para avisar.
     fn mark_activity(&self) {
         if let Some(level_file) = &self.config.level_file {
-            let _ = std::fs::write(activity_file_path(level_file), now_unix_ms().to_string());
+            if let Err(e) =
+                std::fs::write(activity_file_path(level_file), now_unix_ms().to_string())
+            {
+                eprintln!("[muse-cowork-screen] nao foi possivel gravar arquivo de atividade: {e}");
+            }
         }
     }
 
     /// Avisa a UI de onde o agente clicou (ela desenha o ponteiro azul); coordenada de tela.
     fn mark_click(&self, x: i32, y: i32) {
         if let Some(level_file) = &self.config.level_file {
-            let _ = std::fs::write(click_file_path(level_file), format!("{x} {y} {}", now_unix_ms()));
+            if let Err(e) = std::fs::write(
+                click_file_path(level_file),
+                format!("{x} {y} {}", now_unix_ms()),
+            ) {
+                eprintln!("[muse-cowork-screen] nao foi possivel gravar arquivo de clique: {e}");
+            }
         }
     }
 
@@ -613,11 +767,145 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         if active {
             self.mark_activity();
         }
+        let started = std::time::Instant::now();
         let result = self.run_tool_call(params);
         if active {
             self.mark_activity();
         }
+        self.log_test_action(params, &result, started.elapsed());
         result
+    }
+
+    /// Com um passo de teste aberto, anota a acao feita (e o erro, se houve) no relatorio.
+    fn log_test_action(&mut self, params: &Value, result: &Value, took: std::time::Duration) {
+        let Some(run) = self.test_run.as_mut().filter(|r| r.has_open_step()) else {
+            return;
+        };
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.starts_with("test_") {
+            return;
+        }
+        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        // O texto digitado nao vai para o relatorio (pode ser senha): so o tamanho.
+        let summary = if name == "type_text" {
+            let n = args.get("text").and_then(Value::as_str).map_or(0, |t| t.chars().count());
+            format!("digitou {n} caracteres")
+        } else {
+            let mut a = args;
+            if let Some(o) = a.as_object_mut() {
+                o.remove("screenshot_after");
+                o.remove("settle_ms");
+            }
+            a.to_string()
+        };
+        let error = (result.get("isError") == Some(&Value::Bool(true))).then(|| {
+            result["content"][0]["text"].as_str().unwrap_or("erro").to_string()
+        });
+        run.log_action(ActionRec {
+            tool: name.to_string(),
+            summary,
+            ms: took.as_millis() as u64,
+            error,
+        });
+    }
+
+    /// Captura para o relatorio (antes/depois): nao mexe no espaco de coordenadas dos cliques.
+    fn report_jpeg(&mut self) -> Option<Vec<u8>> {
+        let img = self.capture.capture(self.last_target.unwrap_or(CaptureTarget::Screen)).ok()?;
+        let (resized, _) = resize_for_screenshot(img, MAX_SCREENSHOT_WIDTH);
+        let mut bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY)
+            .encode_image(&resized.to_rgb8())
+            .ok()?;
+        Some(bytes)
+    }
+
+    fn call_test_start(&mut self, args: &Value) -> Value {
+        let Some(name) = args.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()) else {
+            return tool_error("parametro obrigatorio 'name' (nome do teste) ausente");
+        };
+        let cwd = match std::env::current_dir() {
+            Ok(d) => d,
+            Err(e) => return tool_error(&format!("sem pasta de trabalho: {e}")),
+        };
+        // So dentro da pasta de trabalho: o agente nao escolhe onde o servidor escreve.
+        let base = match args.get("dir").and_then(Value::as_str) {
+            Some(d) => {
+                let inside = std::fs::canonicalize(d)
+                    .ok()
+                    .zip(std::fs::canonicalize(&cwd).ok())
+                    .is_some_and(|(want, root)| want.starts_with(root));
+                if !inside {
+                    return tool_error("'dir' precisa existir e ficar dentro da pasta de trabalho do servidor");
+                }
+                PathBuf::from(d)
+            }
+            None => cwd,
+        };
+        if let Some(old) = self.test_run.as_mut() {
+            let _ = old.finish("encerrado porque outro teste comecou");
+        }
+        match TestRun::create(&base, name) {
+            Ok(run) => {
+                let dir = run.dir().display().to_string();
+                self.test_run = Some(run);
+                text_result(&format!("teste iniciado; relatorio em {dir}"))
+            }
+            Err(e) => tool_error(&format!("nao consegui criar a pasta do teste: {e}")),
+        }
+    }
+
+    fn call_test_step(&mut self, args: &Value) -> Value {
+        let (Some(desc), Some(expected)) = (
+            args.get("description").and_then(Value::as_str).filter(|d| !d.trim().is_empty()),
+            args.get("expected").and_then(Value::as_str).filter(|d| !d.trim().is_empty()),
+        ) else {
+            return tool_error("parametros obrigatorios 'description' e 'expected' ausentes");
+        };
+        if self.test_run.is_none() {
+            return tool_error("nenhum teste aberto: chame test_start primeiro");
+        }
+        let before = self.report_jpeg();
+        let Some(run) = self.test_run.as_mut() else {
+            return tool_error("nenhum teste aberto: chame test_start primeiro");
+        };
+        match run.begin_step(desc, expected, before) {
+            Ok((n, k)) => text_result(&format!("passo {n}, tentativa {k}: agora faca a acao e feche com test_result")),
+            Err(e) => tool_error(&format!("falha ao gravar o passo: {e}")),
+        }
+    }
+
+    fn call_test_result(&mut self, args: &Value) -> Value {
+        let Some(status) = args.get("status").and_then(Value::as_str).and_then(TestStatus::parse) else {
+            return tool_error("parametro 'status' deve ser 'pass' ou 'fail'");
+        };
+        let observed = args.get("observed").and_then(Value::as_str).unwrap_or("");
+        if !self.test_run.as_ref().is_some_and(TestRun::has_open_step) {
+            return tool_error("nenhum passo aberto: chame test_step primeiro");
+        }
+        let after = self.report_jpeg();
+        let Some(run) = self.test_run.as_mut() else {
+            return tool_error("nenhum teste aberto");
+        };
+        match run.end_step(status, observed, after) {
+            Ok(Some(ms)) => text_result(&format!("passo gravado em {:.1} s", ms as f64 / 1000.0)),
+            Ok(None) => tool_error("nenhum passo aberto"),
+            Err(e) => tool_error(&format!("falha ao gravar o resultado: {e}")),
+        }
+    }
+
+    fn call_test_finish(&mut self, args: &Value) -> Value {
+        let Some(run) = self.test_run.as_mut() else {
+            return tool_error("nenhum teste aberto");
+        };
+        let summary = args.get("summary").and_then(Value::as_str).unwrap_or("");
+        if let Err(e) = run.finish(summary) {
+            return tool_error(&format!("falha ao gravar o relatorio: {e}"));
+        }
+        let (p, f, n) = run.counts();
+        let dir = run.dir().display().to_string();
+        self.test_run = None;
+        text_result(&format!("teste encerrado: {p} passaram, {f} falharam, {n} sem resultado; relatorio em {dir}"))
     }
 
     fn run_tool_call(&mut self, params: &Value) -> Value {
@@ -626,10 +914,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             return tool_error("Computer Use desligado (nivel Off, ou arquivo de nivel sem batida ha mais de 10 s)");
         }
 
-        let name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params
             .get("arguments")
             .cloned()
@@ -637,14 +922,21 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
 
         match name {
             "take_screenshot" => self.call_take_screenshot(&args),
-            "mouse_click" | "type_text" | "key_press" => {
+            "wait" => self.call_wait(&args),
+            "zoom" => self.call_zoom(&args),
+            "mouse_click" | "mouse_scroll" | "mouse_drag" | "type_text" | "key_press"
+            | "test_start" | "test_step" | "test_result" | "test_finish" => {
                 if level != SafetyLevel::ObserveAndAct {
-                    return tool_error(
-                        "acao de input bloqueada no nivel 'observe' (requer 'act')",
-                    );
+                    return tool_error("acao de input bloqueada no nivel 'observe' (requer 'act')");
                 }
                 match name {
                     "mouse_click" => self.call_mouse_click(&args),
+                    "test_start" => self.call_test_start(&args),
+                    "test_step" => self.call_test_step(&args),
+                    "test_result" => self.call_test_result(&args),
+                    "test_finish" => self.call_test_finish(&args),
+                    "mouse_scroll" => self.call_mouse_scroll(&args),
+                    "mouse_drag" => self.call_mouse_drag(&args),
                     "type_text" => self.call_type_text(&args),
                     "key_press" => self.call_key_press(&args),
                     _ => unreachable!(),
@@ -669,6 +961,11 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             }
         };
 
+        self.shoot(target)
+    }
+
+    /// Captura, reduz, codifica e guarda o espaco de coordenadas da imagem devolvida.
+    fn shoot(&mut self, target: CaptureTarget) -> Value {
         let raw_img = match self.capture.capture(target) {
             Ok(img) => img,
             Err(e) => return tool_error(&e.to_string()),
@@ -683,6 +980,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         }
 
         self.last_shot = Some(info);
+        self.last_target = Some(target);
         self.origin = self.capture.origin();
         let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
         let meta = format!(
@@ -713,10 +1011,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         let Some(y) = args.get("y").and_then(Value::as_i64) else {
             return tool_error("parametro obrigatorio 'y' (inteiro) ausente");
         };
-        let button_str = args
-            .get("button")
-            .and_then(Value::as_str)
-            .unwrap_or("left");
+        let button_str = args.get("button").and_then(Value::as_str).unwrap_or("left");
         let button = match button_str {
             "left" => MouseButton::Left,
             "right" => MouseButton::Right,
@@ -736,13 +1031,195 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             Err(e) => return tool_error(&e.to_string()),
         };
 
-        if let Err(e) = self.input.mouse_click(rx.saturating_add(self.origin.0), ry.saturating_add(self.origin.1), button) {
+        // A janela ativa pode ter se movido depois da screenshot: reconfere a
+        // posicao agora, para o clique cair no ponto certo da janela atual.
+        let mut origin = self.origin;
+        if self.last_target == Some(CaptureTarget::ActiveWindow) {
+            if let Some(fresh) = self.capture.active_origin() {
+                origin = fresh;
+                self.origin = fresh;
+            }
+        }
+
+        let double = args.get("double").and_then(Value::as_bool).unwrap_or(false);
+        let (ax, ay) = (rx.saturating_add(origin.0), ry.saturating_add(origin.1));
+        let done = if double {
+            if button != MouseButton::Left {
+                return tool_error("duplo clique so existe com o botao esquerdo");
+            }
+            self.input.mouse_double_click(ax, ay)
+        } else {
+            self.input.mouse_click(ax, ay, button)
+        };
+        if let Err(e) = done {
             return tool_error(&e.to_string());
         }
 
-        self.mark_click(rx.saturating_add(self.origin.0), ry.saturating_add(self.origin.1));
+        self.mark_click(
+            rx.saturating_add(origin.0),
+            ry.saturating_add(origin.1),
+        );
+        let kind = if double { "duplo clique" } else { "clique" };
+        let done = json!({
+            "content": [{"type": "text", "text": format!("{kind} {button_str} em ({rx}, {ry})")}],
+            "isError": false
+        });
+        self.with_screenshot_after(done, args, 400)
+    }
+
+    /// Converte um ponto do espaco da ultima screenshot para a tela, ja somando a origem da janela.
+    fn resolve_point(&mut self, x: i64, y: i64) -> Result<(i32, i32), String> {
+        let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) else {
+            return Err("coordenadas fora do intervalo permitido".to_string());
+        };
+        let (rx, ry) = map_click_coordinates(x, y, self.last_shot).map_err(|e| e.to_string())?;
+        let mut origin = self.origin;
+        if self.last_target == Some(CaptureTarget::ActiveWindow) {
+            if let Some(fresh) = self.capture.active_origin() {
+                origin = fresh;
+                self.origin = fresh;
+            }
+        }
+        Ok((rx.saturating_add(origin.0), ry.saturating_add(origin.1)))
+    }
+
+    /// Acoes devolvem, por padrao, uma nova screenshot depois de `settle_ms` (padrao 400; 200 em tecla): o agente ve o
+    /// resultado sem pedir outra captura, e as coordenadas seguintes ja valem para a imagem mais nova.
+    /// `screenshot_after: false` desliga. Falha na captura nao desfaz a acao: vira um aviso no texto.
+    fn with_screenshot_after(&mut self, mut result: Value, args: &Value, default_settle: u64) -> Value {
+        if !args.get("screenshot_after").and_then(Value::as_bool).unwrap_or(true) {
+            return result;
+        }
+        let Some(target) = self.last_target else {
+            return result;
+        };
+        let settle = args.get("settle_ms").and_then(Value::as_u64).unwrap_or(default_settle).min(MAX_WAIT_MS);
+        std::thread::sleep(std::time::Duration::from_millis(settle));
+        let shot = self.shoot(target);
+        if let (Some(list), Some(extra)) = (
+            result.get_mut("content").and_then(Value::as_array_mut),
+            shot.get("content").and_then(Value::as_array),
+        ) {
+            if shot.get("isError") == Some(&Value::Bool(true)) {
+                list.push(json!({"type": "text", "text": "aviso: acao feita, mas a nova captura falhou"}));
+            } else {
+                list.extend(extra.iter().cloned());
+            }
+        }
+        result
+    }
+
+    fn call_mouse_scroll(&mut self, args: &Value) -> Value {
+        let (Some(x), Some(y)) = (
+            args.get("x").and_then(Value::as_i64),
+            args.get("y").and_then(Value::as_i64),
+        ) else {
+            return tool_error("parametros obrigatorios 'x' e 'y' (inteiros)");
+        };
+        let amount = args.get("amount").and_then(Value::as_i64).unwrap_or(3).clamp(1, 50) as i32;
+        let (dx, dy) = match args.get("direction").and_then(Value::as_str).unwrap_or("down") {
+            "down" => (0, amount),
+            "up" => (0, -amount),
+            "right" => (amount, 0),
+            "left" => (-amount, 0),
+            other => {
+                return tool_error(&format!(
+                    "direction invalida '{other}' (use up, down, left ou right)"
+                ))
+            }
+        };
+        let (px, py) = match self.resolve_point(x, y) {
+            Ok(p) => p,
+            Err(e) => return tool_error(&e),
+        };
+        if let Err(e) = self.input.mouse_scroll(px, py, dx, dy) {
+            return tool_error(&e.to_string());
+        }
+        self.mark_click(px, py);
+        let done = json!({
+            "content": [{"type": "text", "text": format!("rolagem de {amount} em ({x}, {y})")}],
+            "isError": false
+        });
+        self.with_screenshot_after(done, args, 400)
+    }
+
+    fn call_mouse_drag(&mut self, args: &Value) -> Value {
+        let get = |k: &str| args.get(k).and_then(Value::as_i64);
+        let (Some(x1), Some(y1), Some(x2), Some(y2)) = (get("x1"), get("y1"), get("x2"), get("y2")) else {
+            return tool_error("parametros obrigatorios 'x1', 'y1', 'x2' e 'y2' (inteiros)");
+        };
+        let (ax, ay) = match self.resolve_point(x1, y1) {
+            Ok(p) => p,
+            Err(e) => return tool_error(&e),
+        };
+        let (bx, by) = match self.resolve_point(x2, y2) {
+            Ok(p) => p,
+            Err(e) => return tool_error(&e),
+        };
+        if let Err(e) = self.input.mouse_drag(ax, ay, bx, by) {
+            return tool_error(&e.to_string());
+        }
+        self.mark_click(bx, by);
+        let done = json!({
+            "content": [{"type": "text", "text": format!("arrastado de ({x1}, {y1}) para ({x2}, {y2})")}],
+            "isError": false
+        });
+        self.with_screenshot_after(done, args, 400)
+    }
+
+    /// Espera a tela assentar (ate 10 s); nao mexe em nada.
+    fn call_wait(&mut self, args: &Value) -> Value {
+        let Some(ms) = args.get("ms").and_then(Value::as_u64) else {
+            return tool_error("parametro obrigatorio 'ms' (inteiro, ate 10000) ausente");
+        };
+        let ms = ms.min(MAX_WAIT_MS);
+        std::thread::sleep(std::time::Duration::from_millis(ms));
         json!({
-            "content": [{"type": "text", "text": format!("clique {button_str} em ({rx}, {ry})")}],
+            "content": [{"type": "text", "text": format!("esperou {ms} ms")}],
+            "isError": false
+        })
+    }
+
+    /// Recorte da tela em resolucao cheia, com as coordenadas da ultima screenshot. Serve para ler texto
+    /// pequeno e conferir um detalhe sem mudar o espaco de coordenadas dos cliques.
+    fn call_zoom(&mut self, args: &Value) -> Value {
+        let get = |k: &str| args.get(k).and_then(Value::as_i64);
+        let (Some(x), Some(y), Some(w), Some(h)) = (get("x"), get("y"), get("width"), get("height")) else {
+            return tool_error("parametros obrigatorios 'x', 'y', 'width' e 'height' (inteiros)");
+        };
+        let (Some(shot), Some(target)) = (self.last_shot, self.last_target) else {
+            return tool_error("sem screenshot anterior: capture a tela antes de ampliar");
+        };
+        if x < 0 || y < 0 || w <= 0 || h <= 0 {
+            return tool_error("regiao invalida: x, y >= 0 e width, height > 0");
+        }
+        let img = match self.capture.capture(target) {
+            Ok(i) => i,
+            Err(e) => return tool_error(&e.to_string()),
+        };
+        // Ponta a ponta na imagem original: a regiao vem no espaco da screenshot reduzida.
+        let inv = if shot.scale > 0.0 { 1.0 / shot.scale } else { 1.0 };
+        let sx = ((x as f64) * inv).round() as u32;
+        let sy = ((y as f64) * inv).round() as u32;
+        let sw = (((w as f64) * inv).round() as u32).max(1);
+        let sh = (((h as f64) * inv).round() as u32).max(1);
+        if sx >= img.width() || sy >= img.height() {
+            return tool_error("regiao fora da tela");
+        }
+        let sw = sw.min(img.width() - sx);
+        let sh = sh.min(img.height() - sy);
+        let crop = image::imageops::crop_imm(&img, sx, sy, sw, sh).to_image();
+        let (resized, _) = resize_for_screenshot(crop, MAX_SCREENSHOT_WIDTH);
+        let mut jpeg_bytes = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, JPEG_QUALITY);
+        if let Err(e) = encoder.encode_image(&resized.to_rgb8()) {
+            return tool_error(&format!("falha ao codificar JPEG: {e}"));
+        }
+        json!({
+            "content": [
+                {"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(jpeg_bytes), "mimeType": "image/jpeg"},
+                {"type": "text", "text": format!("recorte de ({x}, {y}) {w}x{h} em resolucao cheia; coordenadas de clique continuam as da ultima screenshot")}
+            ],
             "isError": false
         })
     }
@@ -751,18 +1228,34 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         let Some(text) = args.get("text").and_then(Value::as_str) else {
             return tool_error("parametro obrigatorio 'text' (string) ausente");
         };
-        if text.chars().count() > MAX_TYPE_TEXT_CHARS {
+        let total = text.chars().count();
+        if total > MAX_TYPE_TEXT_CHARS {
             return tool_error(&format!(
                 "texto excede limite de {MAX_TYPE_TEXT_CHARS} caracteres"
             ));
         }
-        if let Err(e) = self.input.type_text(text) {
-            return tool_error(&e.to_string());
+        // O nivel e reconferido antes de cada tecla (fail-closed via
+        // `read_level_file_fail_closed`): se o usuario revogar "Observar e
+        // agir" no meio, a digitacao para na tecla seguinte em vez de
+        // continuar ate o fim — e a resposta diz quantos caracteres sairam.
+        // Copia o necesario para o fechamento nao pedir `self` emprestado
+        // junto com o driver de input.
+        let level_file = self.config.level_file.clone();
+        let initial = self.config.initial_level;
+        let keep_going = move || match &level_file {
+            Some(path) => read_level_file_fail_closed(path) == SafetyLevel::ObserveAndAct,
+            None => initial == SafetyLevel::ObserveAndAct,
+        };
+        match self.input.type_text(text, &keep_going) {
+            Ok(n) if n >= total => json!({
+                "content": [{"type": "text", "text": format!("digitado {total} caracteres")}],
+                "isError": false
+            }),
+            Ok(n) => tool_error(&format!(
+                "digitacao interrompida apos {n} de {total} caracteres: nivel de Computer Use revogado durante a digitacao"
+            )),
+            Err(e) => tool_error(&e.to_string()),
         }
-        json!({
-            "content": [{"type": "text", "text": format!("digitado {} caracteres", text.chars().count())}],
-            "isError": false
-        })
     }
 
     fn call_key_press(&mut self, args: &Value) -> Value {
@@ -776,10 +1269,11 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         if let Err(e) = self.input.key_press(&combo) {
             return tool_error(&e.to_string());
         }
-        json!({
+        let done = json!({
             "content": [{"type": "text", "text": format!("tecla enviada: {key_str}")}],
             "isError": false
-        })
+        });
+        self.with_screenshot_after(done, args, 200)
     }
 
     /// Loop principal stdio: le uma linha JSON-RPC por vez, escreve apenas frames no stdout.
@@ -874,6 +1368,10 @@ pub fn read_level_file_fail_closed(path: &Path) -> SafetyLevel {
     }
 }
 
+fn text_result(msg: &str) -> Value {
+    json!({"content": [{"type": "text", "text": msg}], "isError": false})
+}
+
 fn tool_error(msg: &str) -> Value {
     json!({
         "content": [{"type": "text", "text": msg}],
@@ -881,7 +1379,15 @@ fn tool_error(msg: &str) -> Value {
     })
 }
 
-/// Sempre lista as quatro ferramentas: o host le a lista uma vez, ao subir o servidor, entao
+/// Parametros comuns das acoes: devolvem uma nova screenshot por padrao.
+fn after_props() -> Value {
+    json!({
+        "screenshot_after": {"type": "boolean", "default": true, "description": "devolve uma nova screenshot depois da acao (as proximas coordenadas valem para ela)"},
+        "settle_ms": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "default": 400, "description": "espera antes da nova screenshot, para a tela assentar (padrao 200 em key_press)"}
+    })
+}
+
+/// Sempre lista todas as ferramentas: o host le a lista uma vez, ao subir o servidor, entao
 /// esconder ferramentas por nivel faria trocar o nivel no app nao valer para a sessao aberta.
 /// Quem barra e o `tools/call`, que confere o nivel a cada chamada.
 fn tool_definitions() -> Vec<Value> {
@@ -901,50 +1407,161 @@ fn tool_definitions() -> Vec<Value> {
         }
     })];
 
-    {
-        tools.push(json!({
-            "name": "mouse_click",
-            "description": "Move o cursor e clica usando coordenadas no espaco da ultima screenshot. Exige o nivel 'Observar e agir'.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "x": {"type": "integer", "minimum": 0},
-                    "y": {"type": "integer", "minimum": 0},
-                    "button": {
-                        "type": "string",
-                        "enum": ["left", "right", "middle"],
-                        "default": "left"
-                    }
+    tools.push(json!({
+        "name": "mouse_click",
+        "description": "Desliza o cursor de forma visivel ate o ponto e clica, usando coordenadas no espaco da ultima screenshot. Prefira clicar com o mouse a abrir coisas pelo teclado, para o usuario ver o cursor mexendo. Exige o nivel 'Observar e agir'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "minimum": 0},
+                "y": {"type": "integer", "minimum": 0},
+                "button": {
+                    "type": "string",
+                    "enum": ["left", "right", "middle"],
+                    "default": "left"
                 },
-                "required": ["x", "y"],
-                "additionalProperties": false
-            }
-        }));
-        tools.push(json!({
-            "name": "type_text",
-            "description": "Digita texto no foco atual (maximo 10000 caracteres). Exige o nivel 'Observar e agir'.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "text": {"type": "string", "maxLength": MAX_TYPE_TEXT_CHARS}
-                },
-                "required": ["text"],
-                "additionalProperties": false
-            }
-        }));
-        tools.push(json!({
-            "name": "key_press",
-            "description": "Pressiona tecla ou combinacao (ex.: Enter, Escape, ctrl+c, ctrl+shift+t, alt+f4). Exige o nivel 'Observar e agir'.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "key": {"type": "string", "minLength": 1}
-                },
-                "required": ["key"],
-                "additionalProperties": false
-            }
-        }));
-    }
+                "double": {"type": "boolean", "default": false, "description": "duplo clique (so botao esquerdo)"},
+                "screenshot_after": after_props()["screenshot_after"],
+                "settle_ms": after_props()["settle_ms"]
+            },
+            "required": ["x", "y"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "type_text",
+        "description": "Digita texto no foco atual, letra por letra, como uma pessoa (maximo 10000 caracteres). Exige o nivel 'Observar e agir'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "maxLength": MAX_TYPE_TEXT_CHARS}
+            },
+            "required": ["text"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "key_press",
+        "description": "Pressiona tecla ou combinacao (ex.: Enter, Escape, ctrl+c, ctrl+shift+t, alt+f4). Exige o nivel 'Observar e agir'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "minLength": 1},
+                "screenshot_after": after_props()["screenshot_after"],
+                "settle_ms": after_props()["settle_ms"]
+            },
+            "required": ["key"],
+            "additionalProperties": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "mouse_scroll",
+        "description": "Gira a roda do mouse sobre o ponto (coordenadas da ultima screenshot). Exige o nivel 'Observar e agir'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "minimum": 0},
+                "y": {"type": "integer", "minimum": 0},
+                "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "default": "down"},
+                "amount": {"type": "integer", "minimum": 1, "maximum": 50, "default": 3, "description": "cliques da roda"},
+                "screenshot_after": after_props()["screenshot_after"],
+                "settle_ms": after_props()["settle_ms"]
+            },
+            "required": ["x", "y"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "mouse_drag",
+        "description": "Arrasta com o botao esquerdo de (x1, y1) ate (x2, y2), coordenadas da ultima screenshot. Exige o nivel 'Observar e agir'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x1": {"type": "integer", "minimum": 0},
+                "y1": {"type": "integer", "minimum": 0},
+                "x2": {"type": "integer", "minimum": 0},
+                "y2": {"type": "integer", "minimum": 0},
+                "screenshot_after": after_props()["screenshot_after"],
+                "settle_ms": after_props()["settle_ms"]
+            },
+            "required": ["x1", "y1", "x2", "y2"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "test_start",
+        "description": "Abre um teste de tela e cria a pasta do relatorio (.muse-tests/<data>-<nome>/ com report.md e report.json). Use test_step para cada passo. Exige o nivel 'Observar e agir'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1},
+                "dir": {"type": "string", "description": "pasta (dentro da pasta de trabalho do servidor) onde criar .muse-tests; padrao: a propria pasta de trabalho"}
+            },
+            "required": ["name"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "test_step",
+        "description": "Abre um passo do teste: diz o que vai fazer e o que espera ver. Guarda a captura de antes. Repetir a mesma 'description' conta como nova tentativa do mesmo passo. Feche com test_result.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "description": {"type": "string", "minLength": 1},
+                "expected": {"type": "string", "minLength": 1}
+            },
+            "required": ["description", "expected"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "test_result",
+        "description": "Fecha o passo aberto: 'pass' ou 'fail', com o que foi realmente observado. Guarda a captura de depois, o tempo e as acoes do passo. Se falhou, tente de novo com test_step de mesma description.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["pass", "fail"]},
+                "observed": {"type": "string"}
+            },
+            "required": ["status"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "test_finish",
+        "description": "Encerra o teste e grava o relatorio final, com um resumo opcional.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"summary": {"type": "string"}},
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "wait",
+        "description": "Espera a tela assentar (ate 10000 ms), por exemplo depois de abrir um programa. Nao mexe em nada.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"ms": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS}},
+            "required": ["ms"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "zoom",
+        "description": "Recorte da tela em resolucao cheia (para ler texto pequeno). Regiao nas coordenadas da ultima screenshot; os cliques seguintes continuam nelas.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "minimum": 0},
+                "y": {"type": "integer", "minimum": 0},
+                "width": {"type": "integer", "minimum": 1},
+                "height": {"type": "integer", "minimum": 1}
+            },
+            "required": ["x", "y", "width", "height"],
+            "additionalProperties": false
+        }
+    }));
 
     tools
 }
@@ -957,6 +1574,9 @@ mod tests {
         width: u32,
         height: u32,
         origin: (i32, i32),
+        /// Posicao "atual" da janela ativa no momento do clique: difere de
+        /// `origin` quando a janela se moveu depois da screenshot.
+        fresh_origin: Option<(i32, i32)>,
     }
 
     impl ScreenCapture for FakeCapture {
@@ -969,6 +1589,9 @@ mod tests {
         }
         fn origin(&self) -> (i32, i32) {
             self.origin
+        }
+        fn active_origin(&mut self) -> Option<(i32, i32)> {
+            self.fresh_origin
         }
     }
 
@@ -984,12 +1607,65 @@ mod tests {
             self.clicks.push((x, y, button));
             Ok(())
         }
-        fn type_text(&mut self, text: &str) -> Result<(), ScreenError> {
-            self.typed.push(text.to_string());
-            Ok(())
+        fn type_text(
+            &mut self,
+            text: &str,
+            keep_going: &dyn Fn() -> bool,
+        ) -> Result<usize, ScreenError> {
+            let mut done = 0usize;
+            for ch in text.chars() {
+                if !keep_going() {
+                    break;
+                }
+                done += 1;
+                self.typed.push(ch.to_string());
+            }
+            Ok(done)
         }
         fn key_press(&mut self, combo: &KeyCombo) -> Result<(), ScreenError> {
             self.keys.push(combo.clone());
+            Ok(())
+        }
+    }
+
+    /// Driver de teste: apos a primeira tecla, revoga o nivel (escreve
+    /// "observe" no level-file), simulando o usuario desligando "Observar e
+    /// agir" no meio de uma digitacao longa.
+    struct RevokingInput {
+        typed: Vec<String>,
+        level_file: PathBuf,
+        revoked: bool,
+    }
+
+    impl InputDriver for RevokingInput {
+        fn mouse_click(
+            &mut self,
+            _x: i32,
+            _y: i32,
+            _button: MouseButton,
+        ) -> Result<(), ScreenError> {
+            Ok(())
+        }
+        fn type_text(
+            &mut self,
+            text: &str,
+            keep_going: &dyn Fn() -> bool,
+        ) -> Result<usize, ScreenError> {
+            let mut done = 0usize;
+            for ch in text.chars() {
+                if !keep_going() {
+                    break;
+                }
+                done += 1;
+                self.typed.push(ch.to_string());
+                if !self.revoked {
+                    self.revoked = true;
+                    let _ = std::fs::write(&self.level_file, "observe");
+                }
+            }
+            Ok(done)
+        }
+        fn key_press(&mut self, _combo: &KeyCombo) -> Result<(), ScreenError> {
             Ok(())
         }
     }
@@ -1009,6 +1685,7 @@ mod tests {
                 width: w,
                 height: h,
                 origin: (0, 0),
+                fresh_origin: None,
             },
             FakeInput::default(),
         )
@@ -1046,12 +1723,28 @@ mod tests {
     }
 
     #[test]
+    fn request_without_method_gets_invalid_request_instead_of_silence() {
+        let mut srv = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
+        // Request com `id` mas sem `method`: antes nao devolvia nada e o host
+        // ficaria esperando; agora responde -32600.
+        let r = srv
+            .handle_frame(json!({"jsonrpc": "2.0", "id": 9, "params": {}}))
+            .unwrap();
+        assert_eq!(r["error"]["code"], -32600);
+        assert_eq!(r["id"], 9);
+        // Sem `id` e sem `method` valido continua sendo notificacao: sem resposta.
+        assert!(srv
+            .handle_frame(json!({"jsonrpc": "2.0", "method": 42}))
+            .is_none());
+    }
+
+    #[test]
     fn tools_list_is_the_same_at_every_level_and_calls_enforce_it() {
         let mut off = make_server(SafetyLevel::Off, None, 800, 600);
         let r_off = off
             .handle_frame(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(r_off["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(r_off["result"]["tools"].as_array().unwrap().len(), 12);
 
         let mut obs = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
         let r_obs = obs
@@ -1063,13 +1756,29 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(obs_names, vec!["take_screenshot", "mouse_click", "type_text", "key_press"]);
+        assert_eq!(
+            obs_names,
+            vec![
+                "take_screenshot",
+                "mouse_click",
+                "type_text",
+                "key_press",
+                "mouse_scroll",
+                "mouse_drag",
+                "test_start",
+                "test_step",
+                "test_result",
+                "test_finish",
+                "wait",
+                "zoom"
+            ]
+        );
 
         let mut act = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
         let r_act = act
             .handle_frame(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(r_act["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(r_act["result"]["tools"].as_array().unwrap().len(), 12);
     }
 
     #[test]
@@ -1197,10 +1906,20 @@ mod tests {
 
         // Muda arquivo para act sem reiniciar o servidor
         std::fs::write(&tmp, "act").unwrap();
-        let r2 = srv
+        // O clique exige screenshot anterior: sem ela, coordenadas nao tem escala.
+        let shot = srv
             .handle_frame(json!({
                 "jsonrpc": "2.0",
                 "id": 2,
+                "method": "tools/call",
+                "params": {"name": "take_screenshot", "arguments": {}}
+            }))
+            .unwrap();
+        assert_eq!(shot["result"]["isError"], false);
+        let r2 = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
                 "method": "tools/call",
                 "params": {"name": "mouse_click", "arguments": {"x": 10, "y": 20}}
             }))
@@ -1212,7 +1931,7 @@ mod tests {
         let r3 = srv
             .handle_frame(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 12);
         let r4 = srv
             .handle_frame(json!({
                 "jsonrpc": "2.0",
@@ -1227,15 +1946,67 @@ mod tests {
     }
 
     #[test]
+    fn type_text_stops_when_level_is_revoked_mid_typing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "muse_cowork_level_revoke_test_{}.txt",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::write(&tmp, "act").unwrap();
+
+        let mut srv = ScreenMcpServer::new(
+            ScreenServerConfig {
+                initial_level: SafetyLevel::ObserveAndAct,
+                level_file: Some(tmp.clone()),
+            },
+            FakeCapture {
+                width: 800,
+                height: 600,
+                origin: (0, 0),
+                fresh_origin: None,
+            },
+            RevokingInput {
+                typed: Vec::new(),
+                level_file: tmp.clone(),
+                revoked: false,
+            },
+        );
+
+        // O nivel e reconferido antes de cada tecla: a revogacao acontece
+        // depois da 1a tecla, entao so ela sai; o erro diz o progresso.
+        let text = "a".repeat(120);
+        let r = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "type_text", "arguments": {"text": text}}
+            }))
+            .unwrap();
+        assert_eq!(r["result"]["isError"], true);
+        let msg = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains("interrompida apos 1 de 120 caracteres"),
+            "mensagem inesperada: {msg}"
+        );
+        assert_eq!(srv.input.typed, vec!["a".to_string()]);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
     fn stale_level_file_means_the_app_died_so_level_is_off() {
         let tmp = std::env::temp_dir().join(format!(
             "muse_cowork_stale_test_{}.txt",
             uuid::Uuid::now_v7()
         ));
         std::fs::write(&tmp, "act").unwrap();
-        assert_eq!(read_level_file_fail_closed(&tmp), SafetyLevel::ObserveAndAct);
+        assert_eq!(
+            read_level_file_fail_closed(&tmp),
+            SafetyLevel::ObserveAndAct
+        );
 
-        let old = std::time::SystemTime::now() - LEVEL_FILE_STALE - std::time::Duration::from_secs(5);
+        let old =
+            std::time::SystemTime::now() - LEVEL_FILE_STALE - std::time::Duration::from_secs(5);
         std::fs::File::options()
             .write(true)
             .open(&tmp)
@@ -1248,9 +2019,17 @@ mod tests {
 
     #[test]
     fn click_stamp_roundtrips_and_rejects_garbage() {
-        assert_eq!(parse_click("2284 672 1796487569935"), Some((2284, 672, 1796487569935)));
-        assert_eq!(parse_click("-5 10 99
-"), Some((-5, 10, 99)));
+        assert_eq!(
+            parse_click("2284 672 1796487569935"),
+            Some((2284, 672, 1796487569935))
+        );
+        assert_eq!(
+            parse_click(
+                "-5 10 99
+"
+            ),
+            Some((-5, 10, 99))
+        );
         assert_eq!(parse_click(""), None);
         assert_eq!(parse_click("1 2"), None);
         assert_eq!(parse_click("a b c"), None);
@@ -1259,12 +2038,20 @@ mod tests {
 
     #[test]
     fn mouse_click_leaves_its_position_for_the_ui() {
-        let tmp = std::env::temp_dir().join(format!("muse_click_test_{}.txt", uuid::Uuid::now_v7()));
+        let tmp =
+            std::env::temp_dir().join(format!("muse_click_test_{}.txt", uuid::Uuid::now_v7()));
         std::fs::write(&tmp, "act").unwrap();
         let mut srv = make_server(SafetyLevel::ObserveAndAct, Some(tmp.clone()), 800, 600);
-        let r = srv
+        let shot = srv
             .handle_frame(json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "take_screenshot", "arguments": {}}
+            }))
+            .unwrap();
+        assert_eq!(shot["result"]["isError"], false);
+        let r = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": {"name": "mouse_click", "arguments": {"x": 10, "y": 20}}
             }))
             .unwrap();
@@ -1275,6 +2062,25 @@ mod tests {
         assert!(now_unix_ms().saturating_sub(at) < 5_000);
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(click_file_path(&tmp));
+    }
+
+    #[test]
+    fn click_without_screenshot_is_rejected() {
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        // Sem take_screenshot antes, o agente nao tem escala: recusar em vez
+        // de chutar pixels reais.
+        let r = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "mouse_click", "arguments": {"x": 10, "y": 20}}
+            }))
+            .unwrap();
+        assert_eq!(r["result"]["isError"], true);
+        assert!(r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("screenshot"));
+        assert!(srv.input.clicks.is_empty());
     }
 
     #[test]
@@ -1294,10 +2100,116 @@ mod tests {
     }
 
     #[test]
+    fn screen_test_flow_records_steps_attempts_and_actions() {
+        // O servidor so escreve dentro da pasta de trabalho: o teste roda dentro dela (target/).
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("muse-flow-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&base).unwrap();
+        // Fora da pasta de trabalho: recusado.
+        let outside = std::env::temp_dir();
+        let mut other = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        assert_eq!(call(&mut other, "test_start", json!({"name": "x", "dir": outside.to_str().unwrap()}))["result"]["isError"], true);
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        // Sem teste aberto, passo e resultado sao recusados.
+        assert_eq!(call(&mut srv, "test_step", json!({"description": "a", "expected": "b"}))["result"]["isError"], true);
+        let r = call(&mut srv, "test_start", json!({"name": "fluxo", "dir": base.to_str().unwrap()}));
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(call(&mut srv, "test_result", json!({"status": "pass"}))["result"]["isError"], true);
+        call(&mut srv, "take_screenshot", json!({}));
+        call(&mut srv, "test_step", json!({"description": "clicar", "expected": "algo"}));
+        call(&mut srv, "mouse_click", json!({"x": 1, "y": 1, "screenshot_after": false}));
+        call(&mut srv, "type_text", json!({"text": "segredo"}));
+        call(&mut srv, "test_result", json!({"status": "fail", "observed": "nada"}));
+        call(&mut srv, "test_step", json!({"description": "clicar", "expected": "algo"}));
+        call(&mut srv, "test_result", json!({"status": "pass", "observed": "ok"}));
+        assert_eq!(call(&mut srv, "test_result", json!({"status": "maybe"}))["result"]["isError"], true);
+        let r = call(&mut srv, "test_finish", json!({"summary": "fim"}));
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("1 passaram"));
+        let dir = std::fs::read_dir(base.join(".muse-tests")).unwrap().next().unwrap().unwrap().path();
+        let report: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["steps"].as_array().unwrap().len(), 1);
+        let first = &report["steps"][0]["attempts"][0];
+        assert_eq!(first["status"], "fail");
+        let actions = first["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        // O texto digitado nao entra no relatorio.
+        assert!(!report.to_string().contains("segredo"));
+        // Observar nao escreve em disco.
+        let mut obs = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
+        assert_eq!(call(&mut obs, "test_start", json!({"name": "x"}))["result"]["isError"], true);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn click_returns_a_fresh_screenshot_unless_turned_off() {
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        call(&mut srv, "take_screenshot", json!({}));
+        let r = call(&mut srv, "mouse_click", json!({"x": 10, "y": 20, "settle_ms": 0}));
+        let kinds: Vec<&str> = r["result"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, vec!["text", "image", "text"]);
+        let r = call(
+            &mut srv,
+            "mouse_click",
+            json!({"x": 10, "y": 20, "screenshot_after": false}),
+        );
+        assert_eq!(r["result"]["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scroll_drag_and_double_click_need_act_and_a_screenshot() {
+        let mut obs = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
+        call(&mut obs, "take_screenshot", json!({}));
+        let r = call(&mut obs, "mouse_scroll", json!({"x": 5, "y": 5}));
+        assert_eq!(r["result"]["isError"], true);
+        let r = call(&mut obs, "mouse_drag", json!({"x1": 1, "y1": 1, "x2": 9, "y2": 9}));
+        assert_eq!(r["result"]["isError"], true);
+
+        let mut act = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        // Sem screenshot anterior nao ha escala: recusa em vez de adivinhar.
+        let r = call(&mut act, "mouse_scroll", json!({"x": 5, "y": 5}));
+        assert_eq!(r["result"]["isError"], true);
+        call(&mut act, "take_screenshot", json!({}));
+        let r = call(&mut act, "mouse_scroll", json!({"x": 5, "y": 5, "direction": "diagonal"}));
+        assert_eq!(r["result"]["isError"], true);
+        // O driver de teste nao implementa estas acoes: o erro chega ao agente, sem panico.
+        let r = call(&mut act, "mouse_drag", json!({"x1": 1, "y1": 1, "x2": 9, "y2": 9}));
+        assert_eq!(r["result"]["isError"], true);
+        let r = call(&mut act, "mouse_click", json!({"x": 5, "y": 5, "double": true, "button": "right"}));
+        assert_eq!(r["result"]["isError"], true);
+    }
+
+    #[test]
+    fn wait_and_zoom_work_at_observe_level() {
+        let mut srv = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
+        let r = call(&mut srv, "zoom", json!({"x": 0, "y": 0, "width": 100, "height": 50}));
+        assert_eq!(r["result"]["isError"], true); // sem screenshot anterior
+        call(&mut srv, "take_screenshot", json!({}));
+        let r = call(&mut srv, "zoom", json!({"x": 10, "y": 10, "width": 100, "height": 50}));
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(r["result"]["content"][0]["type"], "image");
+        let r = call(&mut srv, "zoom", json!({"x": 5000, "y": 0, "width": 10, "height": 10}));
+        assert_eq!(r["result"]["isError"], true);
+        let r = call(&mut srv, "wait", json!({"ms": 10}));
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(call(&mut srv, "wait", json!({}))["result"]["isError"], true);
+    }
+
+    #[test]
     fn click_adds_window_origin_of_last_screenshot() {
         let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
         srv.capture.origin = (500, 200);
-        call(&mut srv, "take_screenshot", json!({"target": "active_window"}));
+        call(
+            &mut srv,
+            "take_screenshot",
+            json!({"target": "active_window"}),
+        );
         let r = call(&mut srv, "mouse_click", json!({"x": 50, "y": 50}));
         assert_eq!(r["result"]["isError"], false);
         assert_eq!(srv.input.clicks[0].0, 550);
@@ -1305,10 +2217,40 @@ mod tests {
     }
 
     #[test]
+    fn click_uses_fresh_window_position_when_window_moved() {
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        // Screenshot viu a janela em (500, 200), mas ela se moveu para
+        // (700, 300) antes do clique: o clique usa a posicao atual.
+        srv.capture.origin = (500, 200);
+        srv.capture.fresh_origin = Some((700, 300));
+        call(
+            &mut srv,
+            "take_screenshot",
+            json!({"target": "active_window"}),
+        );
+        let r = call(&mut srv, "mouse_click", json!({"x": 50, "y": 50}));
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(srv.input.clicks[0].0, 750);
+        assert_eq!(srv.input.clicks[0].1, 350);
+        // O clique na tela inteira nao reconfere: a captura ja e a tela.
+        srv.capture.origin = (0, 0);
+        srv.capture.fresh_origin = Some((700, 300));
+        call(&mut srv, "take_screenshot", json!({"target": "screen"}));
+        let r = call(&mut srv, "mouse_click", json!({"x": 50, "y": 50}));
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(srv.input.clicks[1].0, 50);
+        assert_eq!(srv.input.clicks[1].1, 50);
+    }
+
+    #[test]
     fn click_with_coordinate_beyond_i32_is_rejected_not_wrapped() {
         let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
         // 2^32 + 100 viraria 100 com `as i32` e passaria na validacao.
-        let r = call(&mut srv, "mouse_click", json!({"x": 4294967396_i64, "y": 100}));
+        let r = call(
+            &mut srv,
+            "mouse_click",
+            json!({"x": 4294967396_i64, "y": 100}),
+        );
         assert_eq!(r["result"]["isError"], true);
         assert!(srv.input.clicks.is_empty());
     }
@@ -1317,8 +2259,13 @@ mod tests {
     fn activity_stamp_is_recent_only_inside_the_window() {
         assert!(activity_is_recent("10000", 11_000, 4_000));
         assert!(!activity_is_recent("10000", 14_000, 4_000));
-        assert!(activity_is_recent("20000
-", 11_000, 4_000), "relogio atras conta como recente");
+        assert!(
+            activity_is_recent(
+                "20000
+", 11_000, 4_000
+            ),
+            "relogio atras conta como recente"
+        );
         assert!(!activity_is_recent("", 11_000, 4_000));
         assert!(!activity_is_recent("lixo", 11_000, 4_000));
     }
