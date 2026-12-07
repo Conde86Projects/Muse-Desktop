@@ -10,6 +10,8 @@ use image::{DynamicImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::test_run::{ActionRec, Status as TestStatus, TestRun};
+
 pub const MCP_SERVER_NAME: &str = "muse-cowork-screen";
 pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -627,6 +629,8 @@ pub struct ScreenMcpServer<C: ScreenCapture, I: InputDriver> {
     /// posicao da janela, porque ela pode ter se movido depois da captura.
     last_target: Option<CaptureTarget>,
     origin: (i32, i32),
+    /// Teste de tela em andamento (`test_start` ... `test_finish`).
+    test_run: Option<TestRun>,
 }
 
 impl ScreenMcpServer<XcapCapture, EnigoInputDriver> {
@@ -644,6 +648,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             last_shot: None,
             last_target: None,
             origin: (0, 0),
+            test_run: None,
         }
     }
 
@@ -762,11 +767,134 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         if active {
             self.mark_activity();
         }
+        let started = std::time::Instant::now();
         let result = self.run_tool_call(params);
         if active {
             self.mark_activity();
         }
+        self.log_test_action(params, &result, started.elapsed());
         result
+    }
+
+    /// Com um passo de teste aberto, anota a acao feita (e o erro, se houve) no relatorio.
+    fn log_test_action(&mut self, params: &Value, result: &Value, took: std::time::Duration) {
+        let Some(run) = self.test_run.as_mut().filter(|r| r.has_open_step()) else {
+            return;
+        };
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.starts_with("test_") {
+            return;
+        }
+        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        // O texto digitado nao vai para o relatorio (pode ser senha): so o tamanho.
+        let summary = if name == "type_text" {
+            let n = args.get("text").and_then(Value::as_str).map_or(0, |t| t.chars().count());
+            format!("digitou {n} caracteres")
+        } else {
+            let mut a = args;
+            if let Some(o) = a.as_object_mut() {
+                o.remove("screenshot_after");
+                o.remove("settle_ms");
+            }
+            a.to_string()
+        };
+        let error = (result.get("isError") == Some(&Value::Bool(true))).then(|| {
+            result["content"][0]["text"].as_str().unwrap_or("erro").to_string()
+        });
+        run.log_action(ActionRec {
+            tool: name.to_string(),
+            summary,
+            ms: took.as_millis() as u64,
+            error,
+        });
+    }
+
+    /// Captura para o relatorio (antes/depois): nao mexe no espaco de coordenadas dos cliques.
+    fn report_jpeg(&mut self) -> Option<Vec<u8>> {
+        let img = self.capture.capture(self.last_target.unwrap_or(CaptureTarget::Screen)).ok()?;
+        let (resized, _) = resize_for_screenshot(img, MAX_SCREENSHOT_WIDTH);
+        let mut bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY)
+            .encode_image(&resized.to_rgb8())
+            .ok()?;
+        Some(bytes)
+    }
+
+    fn call_test_start(&mut self, args: &Value) -> Value {
+        let Some(name) = args.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()) else {
+            return tool_error("parametro obrigatorio 'name' (nome do teste) ausente");
+        };
+        let base = match args.get("dir").and_then(Value::as_str) {
+            Some(d) => PathBuf::from(d),
+            None => match std::env::current_dir() {
+                Ok(d) => d,
+                Err(e) => return tool_error(&format!("sem pasta de trabalho: {e}")),
+            },
+        };
+        if let Some(old) = self.test_run.as_mut() {
+            let _ = old.finish("encerrado porque outro teste comecou");
+        }
+        match TestRun::create(&base, name) {
+            Ok(run) => {
+                let dir = run.dir().display().to_string();
+                self.test_run = Some(run);
+                text_result(&format!("teste iniciado; relatorio em {dir}"))
+            }
+            Err(e) => tool_error(&format!("nao consegui criar a pasta do teste: {e}")),
+        }
+    }
+
+    fn call_test_step(&mut self, args: &Value) -> Value {
+        let (Some(desc), Some(expected)) = (
+            args.get("description").and_then(Value::as_str).filter(|d| !d.trim().is_empty()),
+            args.get("expected").and_then(Value::as_str).filter(|d| !d.trim().is_empty()),
+        ) else {
+            return tool_error("parametros obrigatorios 'description' e 'expected' ausentes");
+        };
+        if self.test_run.is_none() {
+            return tool_error("nenhum teste aberto: chame test_start primeiro");
+        }
+        let before = self.report_jpeg();
+        let Some(run) = self.test_run.as_mut() else {
+            return tool_error("nenhum teste aberto: chame test_start primeiro");
+        };
+        match run.begin_step(desc, expected, before) {
+            Ok((n, k)) => text_result(&format!("passo {n}, tentativa {k}: agora faca a acao e feche com test_result")),
+            Err(e) => tool_error(&format!("falha ao gravar o passo: {e}")),
+        }
+    }
+
+    fn call_test_result(&mut self, args: &Value) -> Value {
+        let Some(status) = args.get("status").and_then(Value::as_str).and_then(TestStatus::parse) else {
+            return tool_error("parametro 'status' deve ser 'pass' ou 'fail'");
+        };
+        let observed = args.get("observed").and_then(Value::as_str).unwrap_or("");
+        if !self.test_run.as_ref().is_some_and(TestRun::has_open_step) {
+            return tool_error("nenhum passo aberto: chame test_step primeiro");
+        }
+        let after = self.report_jpeg();
+        let Some(run) = self.test_run.as_mut() else {
+            return tool_error("nenhum teste aberto");
+        };
+        match run.end_step(status, observed, after) {
+            Ok(Some(ms)) => text_result(&format!("passo gravado em {:.1} s", ms as f64 / 1000.0)),
+            Ok(None) => tool_error("nenhum passo aberto"),
+            Err(e) => tool_error(&format!("falha ao gravar o resultado: {e}")),
+        }
+    }
+
+    fn call_test_finish(&mut self, args: &Value) -> Value {
+        let Some(run) = self.test_run.as_mut() else {
+            return tool_error("nenhum teste aberto");
+        };
+        let summary = args.get("summary").and_then(Value::as_str).unwrap_or("");
+        if let Err(e) = run.finish(summary) {
+            return tool_error(&format!("falha ao gravar o relatorio: {e}"));
+        }
+        let (p, f, n) = run.counts();
+        let dir = run.dir().display().to_string();
+        self.test_run = None;
+        text_result(&format!("teste encerrado: {p} passaram, {f} falharam, {n} sem resultado; relatorio em {dir}"))
     }
 
     fn run_tool_call(&mut self, params: &Value) -> Value {
@@ -785,12 +913,17 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             "take_screenshot" => self.call_take_screenshot(&args),
             "wait" => self.call_wait(&args),
             "zoom" => self.call_zoom(&args),
-            "mouse_click" | "mouse_scroll" | "mouse_drag" | "type_text" | "key_press" => {
+            "mouse_click" | "mouse_scroll" | "mouse_drag" | "type_text" | "key_press"
+            | "test_start" | "test_step" | "test_result" | "test_finish" => {
                 if level != SafetyLevel::ObserveAndAct {
                     return tool_error("acao de input bloqueada no nivel 'observe' (requer 'act')");
                 }
                 match name {
                     "mouse_click" => self.call_mouse_click(&args),
+                    "test_start" => self.call_test_start(&args),
+                    "test_step" => self.call_test_step(&args),
+                    "test_result" => self.call_test_result(&args),
+                    "test_finish" => self.call_test_finish(&args),
                     "mouse_scroll" => self.call_mouse_scroll(&args),
                     "mouse_drag" => self.call_mouse_drag(&args),
                     "type_text" => self.call_type_text(&args),
@@ -1224,6 +1357,10 @@ pub fn read_level_file_fail_closed(path: &Path) -> SafetyLevel {
     }
 }
 
+fn text_result(msg: &str) -> Value {
+    json!({"content": [{"type": "text", "text": msg}], "isError": false})
+}
+
 fn tool_error(msg: &str) -> Value {
     json!({
         "content": [{"type": "text", "text": msg}],
@@ -1338,6 +1475,54 @@ fn tool_definitions() -> Vec<Value> {
                 "settle_ms": after_props()["settle_ms"]
             },
             "required": ["x1", "y1", "x2", "y2"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "test_start",
+        "description": "Abre um teste de tela e cria a pasta do relatorio (.muse-tests/<data>-<nome>/ com report.md e report.json). Use test_step para cada passo. Exige o nivel 'Observar e agir'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1},
+                "dir": {"type": "string", "description": "pasta onde criar .muse-tests (padrao: a pasta de trabalho do servidor)"}
+            },
+            "required": ["name"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "test_step",
+        "description": "Abre um passo do teste: diz o que vai fazer e o que espera ver. Guarda a captura de antes. Repetir a mesma 'description' conta como nova tentativa do mesmo passo. Feche com test_result.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "description": {"type": "string", "minLength": 1},
+                "expected": {"type": "string", "minLength": 1}
+            },
+            "required": ["description", "expected"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "test_result",
+        "description": "Fecha o passo aberto: 'pass' ou 'fail', com o que foi realmente observado. Guarda a captura de depois, o tempo e as acoes do passo. Se falhou, tente de novo com test_step de mesma description.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["pass", "fail"]},
+                "observed": {"type": "string"}
+            },
+            "required": ["status"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "test_finish",
+        "description": "Encerra o teste e grava o relatorio final, com um resumo opcional.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"summary": {"type": "string"}},
             "additionalProperties": false
         }
     }));
@@ -1548,7 +1733,7 @@ mod tests {
         let r_off = off
             .handle_frame(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(r_off["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(r_off["result"]["tools"].as_array().unwrap().len(), 12);
 
         let mut obs = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
         let r_obs = obs
@@ -1569,6 +1754,10 @@ mod tests {
                 "key_press",
                 "mouse_scroll",
                 "mouse_drag",
+                "test_start",
+                "test_step",
+                "test_result",
+                "test_finish",
                 "wait",
                 "zoom"
             ]
@@ -1578,7 +1767,7 @@ mod tests {
         let r_act = act
             .handle_frame(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(r_act["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(r_act["result"]["tools"].as_array().unwrap().len(), 12);
     }
 
     #[test]
@@ -1731,7 +1920,7 @@ mod tests {
         let r3 = srv
             .handle_frame(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 12);
         let r4 = srv
             .handle_frame(json!({
                 "jsonrpc": "2.0",
@@ -1897,6 +2086,41 @@ mod tests {
             "params": {"name": name, "arguments": args}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn screen_test_flow_records_steps_attempts_and_actions() {
+        let base = std::env::temp_dir().join(format!("muse-flow-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&base).unwrap();
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        // Sem teste aberto, passo e resultado sao recusados.
+        assert_eq!(call(&mut srv, "test_step", json!({"description": "a", "expected": "b"}))["result"]["isError"], true);
+        let r = call(&mut srv, "test_start", json!({"name": "fluxo", "dir": base.to_str().unwrap()}));
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(call(&mut srv, "test_result", json!({"status": "pass"}))["result"]["isError"], true);
+        call(&mut srv, "take_screenshot", json!({}));
+        call(&mut srv, "test_step", json!({"description": "clicar", "expected": "algo"}));
+        call(&mut srv, "mouse_click", json!({"x": 1, "y": 1, "screenshot_after": false}));
+        call(&mut srv, "type_text", json!({"text": "segredo"}));
+        call(&mut srv, "test_result", json!({"status": "fail", "observed": "nada"}));
+        call(&mut srv, "test_step", json!({"description": "clicar", "expected": "algo"}));
+        call(&mut srv, "test_result", json!({"status": "pass", "observed": "ok"}));
+        assert_eq!(call(&mut srv, "test_result", json!({"status": "maybe"}))["result"]["isError"], true);
+        let r = call(&mut srv, "test_finish", json!({"summary": "fim"}));
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("1 passaram"));
+        let dir = std::fs::read_dir(base.join(".muse-tests")).unwrap().next().unwrap().unwrap().path();
+        let report: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["steps"].as_array().unwrap().len(), 1);
+        let first = &report["steps"][0]["attempts"][0];
+        assert_eq!(first["status"], "fail");
+        let actions = first["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        // O texto digitado nao entra no relatorio.
+        assert!(!report.to_string().contains("segredo"));
+        // Observar nao escreve em disco.
+        let mut obs = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
+        assert_eq!(call(&mut obs, "test_start", json!({"name": "x"}))["result"]["isError"], true);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -58,7 +58,7 @@ fn mcp_stdio_initialize_tools_list_and_blocks_input_in_observe() {
     .expect("enviar notificacao initialized");
     stdin.flush().expect("flush");
 
-    // 3. tools/list traz as 8 ferramentas em qualquer nivel (quem barra e o tools/call)
+    // 3. tools/list traz as 12 ferramentas em qualquer nivel (quem barra e o tools/call)
     let list = send_and_read(
         &mut stdin,
         &mut reader,
@@ -71,7 +71,7 @@ fn mcp_stdio_initialize_tools_list_and_blocks_input_in_observe() {
     let tools = list["result"]["tools"]
         .as_array()
         .expect("tools deve ser array");
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 12);
     assert_eq!(tools[0]["name"], "take_screenshot");
 
     // 4. tools/call de input bloqueada em observe (nao tira screenshot real)

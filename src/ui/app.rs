@@ -2974,6 +2974,10 @@ fn approval_title(tool_name: &str) -> String {
         Some("mouse_drag") => "arrastar com o mouse",
         Some("zoom") => "ampliar uma parte da tela",
         Some("wait") => "esperar a tela assentar",
+        Some("test_start") => "abrir um teste de tela",
+        Some("test_step") => "registrar um passo do teste",
+        Some("test_result") => "registrar o resultado de um passo",
+        Some("test_finish") => "encerrar o teste de tela",
         _ => return format!("Aprovação necessária: {tool_name}"),
     };
     format!("O agente quer {action}")
