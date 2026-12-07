@@ -358,8 +358,35 @@ impl ChildTransport for ProcessTransport {
     }
 }
 
+/// Confere se o PID ainda e um processo vivo (so Windows): evita que o
+/// `taskkill /F` atinja um PID reciclado pelo SO entre a espera graciosa e a morte.
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    // SAFETY: so leitura de estado; o handle fecha no fim do escopo.
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        // 259 = STILL_ACTIVE: o processo existe e ainda esta rodando.
+        let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == 259;
+        let _ = CloseHandle(handle);
+        alive
+    }
+}
+
 /// Mata um processo e sua arvore por PID.
 pub fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    if !process_is_alive(pid) {
+        // O PID saiu (ou foi reciclado pelo SO) na espera graciosa: nao
+        // dispara o `taskkill /F` contra um processo que pode ser alheio.
+        return;
+    }
     #[cfg(windows)]
     let mut command = {
         use std::os::windows::process::CommandExt;
@@ -1816,15 +1843,7 @@ fn handle_notification(
                 },
             );
         }
-        // Notificacoes informativas aceitas sem erro
-        "session/approvalModeChanged"
-        | "session/branchChanged"
-        | "session/contextUsage"
-        | "session/tokenUsage"
-        | "session/todoListChanged"
-        | "session/goalChanged"
-        | "skill/changed"
-        | "muse/refused" => {}
+        // Demais notificacoes informativas (contexto, tokens, todo, goal…) nao mudam a tela.
         _ => {}
     }
 }
@@ -1864,7 +1883,7 @@ fn is_thinking_kind(kind: &str) -> bool {
     lower.contains("thinking") || lower.contains("reasoning") || lower.contains("analysis")
 }
 
-fn is_tool_kind(kind: &str) -> bool {
+pub(crate) fn is_tool_kind(kind: &str) -> bool {
     let lower = kind.to_ascii_lowercase();
     lower.contains("tool") || lower.contains("shell") || lower.contains("command")
 }

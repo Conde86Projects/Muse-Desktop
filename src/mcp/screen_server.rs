@@ -282,7 +282,9 @@ pub fn map_click_coordinates(
     }
 
     let Some(shot) = last_shot else {
-        return Ok((x, y));
+        return Err(ScreenError::InvalidInput(
+            "sem screenshot anterior: capture a tela antes de clicar".to_string(),
+        ));
     };
 
     if x as u32 >= shot.width || y as u32 >= shot.height {
@@ -311,12 +313,25 @@ pub trait ScreenCapture: Send {
     fn origin(&self) -> (i32, i32) {
         (0, 0)
     }
+    /// Posicao atual da janela ativa, consultada de novo no momento do clique:
+    /// a janela pode ter se movido depois da screenshot. `None` quando nao ha
+    /// como saber (ou quando o alvo nao e a janela ativa).
+    fn active_origin(&mut self) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 /// Trait de driver de mouse/teclado para permitir testes sem display.
 pub trait InputDriver: Send {
     fn mouse_click(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), ScreenError>;
-    fn type_text(&mut self, text: &str) -> Result<(), ScreenError>;
+    /// Digita o texto e devolve quantos caracteres foram digitados. Chama
+    /// `keep_going` antes de cada caractere: quando ele devolve `false` (o
+    /// usuario revogou o nivel no meio da digitacao), para e devolve o progresso.
+    fn type_text(
+        &mut self,
+        text: &str,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Result<usize, ScreenError>;
     fn key_press(&mut self, combo: &KeyCombo) -> Result<(), ScreenError>;
 }
 
@@ -349,15 +364,7 @@ impl ScreenCapture for XcapCapture {
                 monitor.capture_image().map_err(map_xcap_error)
             }
             CaptureTarget::ActiveWindow => {
-                let windows = xcap::Window::all().map_err(map_xcap_error)?;
-                let active = windows
-                    .iter()
-                    .find(|w| {
-                        w.is_focused() && !w.is_minimized() && w.width() > 0 && w.height() > 0
-                    })
-                    .ok_or_else(|| {
-                        ScreenError::CaptureFailed("nenhuma janela ativa encontrada".to_string())
-                    })?;
+                let active = find_active_window()?;
                 self.origin = (active.x(), active.y());
                 active.capture_image().map_err(map_xcap_error)
             }
@@ -367,6 +374,21 @@ impl ScreenCapture for XcapCapture {
     fn origin(&self) -> (i32, i32) {
         self.origin
     }
+
+    fn active_origin(&mut self) -> Option<(i32, i32)> {
+        find_active_window().ok().map(|w| (w.x(), w.y()))
+    }
+}
+
+/// Janela focada atual (nao minimizada, com tamanho): usada na captura e de
+/// novo no momento do clique, porque a janela pode ter se movido depois da
+/// screenshot.
+fn find_active_window() -> Result<xcap::Window, ScreenError> {
+    let windows = xcap::Window::all().map_err(map_xcap_error)?;
+    windows
+        .into_iter()
+        .find(|w| w.is_focused() && !w.is_minimized() && w.width() > 0 && w.height() > 0)
+        .ok_or_else(|| ScreenError::CaptureFailed("nenhuma janela ativa encontrada".to_string()))
 }
 
 fn map_xcap_error(err: xcap::XCapError) -> ScreenError {
@@ -432,22 +454,29 @@ impl InputDriver for EnigoInputDriver {
         Ok(())
     }
 
-    fn type_text(&mut self, text: &str) -> Result<(), ScreenError> {
+    fn type_text(&mut self, text: &str, keep_going: &dyn Fn() -> bool) -> Result<usize, ScreenError> {
         use enigo::Keyboard;
         let mut enigo = Self::open()?;
         // Digitacao humana e precisa: letra por letra, com um atraso curto,
         // em vez de jogar o texto inteiro de uma vez. O usuario ve o texto
         // aparecendo e o campo tem tempo de acompanhar cada tecla. Textos
         // muito longos digitam mais rapido para nao travar o teste.
+        // `keep_going` e conferido antes de cada tecla: se o usuario revogar
+        // "Observar e agir" no meio, a digitacao para na tecla seguinte.
         let delay_ms = if text.chars().count() > 300 { 5 } else { 30 };
         let mut buf = [0u8; 4];
+        let mut typed = 0usize;
         for ch in text.chars() {
+            if !keep_going() {
+                break;
+            }
             enigo
                 .text(ch.encode_utf8(&mut buf))
                 .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            typed += 1;
         }
-        Ok(())
+        Ok(typed)
     }
 
     fn key_press(&mut self, combo: &KeyCombo) -> Result<(), ScreenError> {
@@ -532,6 +561,9 @@ pub struct ScreenMcpServer<C: ScreenCapture, I: InputDriver> {
     capture: C,
     input: I,
     last_shot: Option<ScaledImageInfo>,
+    /// De onde veio a ultima screenshot: o clique na janela ativa reconfere a
+    /// posicao da janela, porque ela pode ter se movido depois da captura.
+    last_target: Option<CaptureTarget>,
     origin: (i32, i32),
 }
 
@@ -548,6 +580,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             capture,
             input,
             last_shot: None,
+            last_target: None,
             origin: (0, 0),
         }
     }
@@ -732,6 +765,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         }
 
         self.last_shot = Some(info);
+        self.last_target = Some(target);
         self.origin = self.capture.origin();
         let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
         let meta = format!(
@@ -782,17 +816,27 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             Err(e) => return tool_error(&e.to_string()),
         };
 
+        // A janela ativa pode ter se movido depois da screenshot: reconfere a
+        // posicao agora, para o clique cair no ponto certo da janela atual.
+        let mut origin = self.origin;
+        if self.last_target == Some(CaptureTarget::ActiveWindow) {
+            if let Some(fresh) = self.capture.active_origin() {
+                origin = fresh;
+                self.origin = fresh;
+            }
+        }
+
         if let Err(e) = self.input.mouse_click(
-            rx.saturating_add(self.origin.0),
-            ry.saturating_add(self.origin.1),
+            rx.saturating_add(origin.0),
+            ry.saturating_add(origin.1),
             button,
         ) {
             return tool_error(&e.to_string());
         }
 
         self.mark_click(
-            rx.saturating_add(self.origin.0),
-            ry.saturating_add(self.origin.1),
+            rx.saturating_add(origin.0),
+            ry.saturating_add(origin.1),
         );
         json!({
             "content": [{"type": "text", "text": format!("clique {button_str} em ({rx}, {ry})")}],
@@ -810,30 +854,28 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
                 "texto excede limite de {MAX_TYPE_TEXT_CHARS} caracteres"
             ));
         }
-        // Digita em blocos e reconfere o nivel entre blocos: o nivel so e
-        // conferido no inicio da chamada (run_tool_call), e um texto longo
-        // leva ate ~50 s digitando. Se o usuario revogar "Observar e agir" no
-        // meio, a digitacao para no proximo bloco em vez de continuar ate o
-        // fim — e a resposta diz quantos caracteres ja foram digitados.
-        const CHUNK_CHARS: usize = 50;
-        let chars: Vec<char> = text.chars().collect();
-        let mut typed = 0usize;
-        for chunk in chars.chunks(CHUNK_CHARS) {
-            if self.current_safety_level() != SafetyLevel::ObserveAndAct {
-                return tool_error(&format!(
-                    "digitacao interrompida apos {typed} de {total} caracteres: nivel de Computer Use revogado durante a digitacao"
-                ));
-            }
-            let chunk_text: String = chunk.iter().collect();
-            if let Err(e) = self.input.type_text(&chunk_text) {
-                return tool_error(&e.to_string());
-            }
-            typed += chunk.len();
+        // O nivel e reconferido antes de cada tecla (fail-closed via
+        // `read_level_file_fail_closed`): se o usuario revogar "Observar e
+        // agir" no meio, a digitacao para na tecla seguinte em vez de
+        // continuar ate o fim — e a resposta diz quantos caracteres sairam.
+        // Copia o necesario para o fechamento nao pedir `self` emprestado
+        // junto com o driver de input.
+        let level_file = self.config.level_file.clone();
+        let initial = self.config.initial_level;
+        let keep_going = move || match &level_file {
+            Some(path) => read_level_file_fail_closed(path) == SafetyLevel::ObserveAndAct,
+            None => initial == SafetyLevel::ObserveAndAct,
+        };
+        match self.input.type_text(text, &keep_going) {
+            Ok(n) if n >= total => json!({
+                "content": [{"type": "text", "text": format!("digitado {total} caracteres")}],
+                "isError": false
+            }),
+            Ok(n) => tool_error(&format!(
+                "digitacao interrompida apos {n} de {total} caracteres: nivel de Computer Use revogado durante a digitacao"
+            )),
+            Err(e) => tool_error(&e.to_string()),
         }
-        json!({
-            "content": [{"type": "text", "text": format!("digitado {total} caracteres")}],
-            "isError": false
-        })
     }
 
     fn call_key_press(&mut self, args: &Value) -> Value {
@@ -1026,6 +1068,9 @@ mod tests {
         width: u32,
         height: u32,
         origin: (i32, i32),
+        /// Posicao "atual" da janela ativa no momento do clique: difere de
+        /// `origin` quando a janela se moveu depois da screenshot.
+        fresh_origin: Option<(i32, i32)>,
     }
 
     impl ScreenCapture for FakeCapture {
@@ -1038,6 +1083,9 @@ mod tests {
         }
         fn origin(&self) -> (i32, i32) {
             self.origin
+        }
+        fn active_origin(&mut self) -> Option<(i32, i32)> {
+            self.fresh_origin
         }
     }
 
@@ -1053,9 +1101,20 @@ mod tests {
             self.clicks.push((x, y, button));
             Ok(())
         }
-        fn type_text(&mut self, text: &str) -> Result<(), ScreenError> {
-            self.typed.push(text.to_string());
-            Ok(())
+        fn type_text(
+            &mut self,
+            text: &str,
+            keep_going: &dyn Fn() -> bool,
+        ) -> Result<usize, ScreenError> {
+            let mut done = 0usize;
+            for ch in text.chars() {
+                if !keep_going() {
+                    break;
+                }
+                done += 1;
+                self.typed.push(ch.to_string());
+            }
+            Ok(done)
         }
         fn key_press(&mut self, combo: &KeyCombo) -> Result<(), ScreenError> {
             self.keys.push(combo.clone());
@@ -1063,9 +1122,9 @@ mod tests {
         }
     }
 
-    /// Driver de teste: na primeira chamada de `type_text`, revoga o nivel
-    /// (escreve "observe" no level-file), simulando o usuario desligando
-    /// "Observar e agir" no meio de uma digitacao longa.
+    /// Driver de teste: apos a primeira tecla, revoga o nivel (escreve
+    /// "observe" no level-file), simulando o usuario desligando "Observar e
+    /// agir" no meio de uma digitacao longa.
     struct RevokingInput {
         typed: Vec<String>,
         level_file: PathBuf,
@@ -1081,13 +1140,24 @@ mod tests {
         ) -> Result<(), ScreenError> {
             Ok(())
         }
-        fn type_text(&mut self, text: &str) -> Result<(), ScreenError> {
-            if !self.revoked {
-                self.revoked = true;
-                let _ = std::fs::write(&self.level_file, "observe");
+        fn type_text(
+            &mut self,
+            text: &str,
+            keep_going: &dyn Fn() -> bool,
+        ) -> Result<usize, ScreenError> {
+            let mut done = 0usize;
+            for ch in text.chars() {
+                if !keep_going() {
+                    break;
+                }
+                done += 1;
+                self.typed.push(ch.to_string());
+                if !self.revoked {
+                    self.revoked = true;
+                    let _ = std::fs::write(&self.level_file, "observe");
+                }
             }
-            self.typed.push(text.to_string());
-            Ok(())
+            Ok(done)
         }
         fn key_press(&mut self, _combo: &KeyCombo) -> Result<(), ScreenError> {
             Ok(())
@@ -1109,6 +1179,7 @@ mod tests {
                 width: w,
                 height: h,
                 origin: (0, 0),
+                fresh_origin: None,
             },
             FakeInput::default(),
         )
@@ -1316,10 +1387,20 @@ mod tests {
 
         // Muda arquivo para act sem reiniciar o servidor
         std::fs::write(&tmp, "act").unwrap();
-        let r2 = srv
+        // O clique exige screenshot anterior: sem ela, coordenadas nao tem escala.
+        let shot = srv
             .handle_frame(json!({
                 "jsonrpc": "2.0",
                 "id": 2,
+                "method": "tools/call",
+                "params": {"name": "take_screenshot", "arguments": {}}
+            }))
+            .unwrap();
+        assert_eq!(shot["result"]["isError"], false);
+        let r2 = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
                 "method": "tools/call",
                 "params": {"name": "mouse_click", "arguments": {"x": 10, "y": 20}}
             }))
@@ -1362,6 +1443,7 @@ mod tests {
                 width: 800,
                 height: 600,
                 origin: (0, 0),
+                fresh_origin: None,
             },
             RevokingInput {
                 typed: Vec::new(),
@@ -1370,8 +1452,8 @@ mod tests {
             },
         );
 
-        // 120 caracteres = blocos de 50/50/20. A revogacao acontece durante o
-        // 1o bloco, entao so ele pode ser digitado; o erro diz o progresso.
+        // O nivel e reconferido antes de cada tecla: a revogacao acontece
+        // depois da 1a tecla, entao so ela sai; o erro diz o progresso.
         let text = "a".repeat(120);
         let r = srv
             .handle_frame(json!({
@@ -1384,11 +1466,10 @@ mod tests {
         assert_eq!(r["result"]["isError"], true);
         let msg = r["result"]["content"][0]["text"].as_str().unwrap();
         assert!(
-            msg.contains("interrompida apos 50 de 120 caracteres"),
+            msg.contains("interrompida apos 1 de 120 caracteres"),
             "mensagem inesperada: {msg}"
         );
-        assert_eq!(srv.input.typed.len(), 1);
-        assert_eq!(srv.input.typed[0].chars().count(), 50);
+        assert_eq!(srv.input.typed, vec!["a".to_string()]);
 
         let _ = std::fs::remove_file(&tmp);
     }
@@ -1442,9 +1523,16 @@ mod tests {
             std::env::temp_dir().join(format!("muse_click_test_{}.txt", uuid::Uuid::now_v7()));
         std::fs::write(&tmp, "act").unwrap();
         let mut srv = make_server(SafetyLevel::ObserveAndAct, Some(tmp.clone()), 800, 600);
-        let r = srv
+        let shot = srv
             .handle_frame(json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "take_screenshot", "arguments": {}}
+            }))
+            .unwrap();
+        assert_eq!(shot["result"]["isError"], false);
+        let r = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": {"name": "mouse_click", "arguments": {"x": 10, "y": 20}}
             }))
             .unwrap();
@@ -1455,6 +1543,25 @@ mod tests {
         assert!(now_unix_ms().saturating_sub(at) < 5_000);
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(click_file_path(&tmp));
+    }
+
+    #[test]
+    fn click_without_screenshot_is_rejected() {
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        // Sem take_screenshot antes, o agente nao tem escala: recusar em vez
+        // de chutar pixels reais.
+        let r = srv
+            .handle_frame(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "mouse_click", "arguments": {"x": 10, "y": 20}}
+            }))
+            .unwrap();
+        assert_eq!(r["result"]["isError"], true);
+        assert!(r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("screenshot"));
+        assert!(srv.input.clicks.is_empty());
     }
 
     #[test]
@@ -1486,6 +1593,32 @@ mod tests {
         assert_eq!(r["result"]["isError"], false);
         assert_eq!(srv.input.clicks[0].0, 550);
         assert_eq!(srv.input.clicks[0].1, 250);
+    }
+
+    #[test]
+    fn click_uses_fresh_window_position_when_window_moved() {
+        let mut srv = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        // Screenshot viu a janela em (500, 200), mas ela se moveu para
+        // (700, 300) antes do clique: o clique usa a posicao atual.
+        srv.capture.origin = (500, 200);
+        srv.capture.fresh_origin = Some((700, 300));
+        call(
+            &mut srv,
+            "take_screenshot",
+            json!({"target": "active_window"}),
+        );
+        let r = call(&mut srv, "mouse_click", json!({"x": 50, "y": 50}));
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(srv.input.clicks[0].0, 750);
+        assert_eq!(srv.input.clicks[0].1, 350);
+        // O clique na tela inteira nao reconfere: a captura ja e a tela.
+        srv.capture.origin = (0, 0);
+        srv.capture.fresh_origin = Some((700, 300));
+        call(&mut srv, "take_screenshot", json!({"target": "screen"}));
+        let r = call(&mut srv, "mouse_click", json!({"x": 50, "y": 50}));
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(srv.input.clicks[1].0, 50);
+        assert_eq!(srv.input.clicks[1].1, 50);
     }
 
     #[test]

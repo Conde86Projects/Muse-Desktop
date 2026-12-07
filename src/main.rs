@@ -105,6 +105,23 @@ fn hide_console_window() {
     }
 }
 
+/// Erro fatal da GUI: no Windows vai para uma caixa de dialogo, porque o console
+/// do app fica escondido e o `eprintln!` sozinho nao chega a ninguem (abrir o app
+/// duas vezes parecia "nao abrir"). Em outros sistemas, so o stderr.
+fn gui_fatal(message: &str) {
+    eprintln!("{message}");
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let caption: Vec<u16> = "Muse Cowork".encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(caption.as_ptr()), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
 fn main() {
     match parse_args() {
         Ok(CliMode::McpScreen(config)) => {
@@ -132,21 +149,28 @@ fn main() {
         Ok(CliMode::Gui) => {
             // Esconde a janela preta de console que o Windows abre junto do
             // app (binario console-subsystem por causa do modo MCP). Sem isso
-            // parece que o programa esta rodando com virus.
+            // parece que o programa esta rodando com virus. Mas rodando a mao
+            // num terminal (`cargo run`), o console e do usuario e nao se
+            // mexe nele: esconde so quando o stdin nao e um terminal.
             #[cfg(windows)]
-            hide_console_window();
+            {
+                use std::io::IsTerminal;
+                if !std::io::stdin().is_terminal() {
+                    hide_console_window();
+                }
+            }
             // Uma janela so: duas dividiriam sessao, config e permissao do Computer Use.
             let _lock = match muse_cowork_rs::ui::app::acquire_instance_lock() {
                 Ok(lock) => lock,
                 Err(e) => {
-                    eprintln!("{e}");
+                    gui_fatal(&e.to_string());
                     std::process::exit(3);
                 }
             };
             let rt = match tokio::runtime::Runtime::new() {
                 Ok(rt) => Arc::new(rt),
                 Err(e) => {
-                    eprintln!("[muse-cowork-rs] falha ao inicializar runtime tokio: {e}");
+                    gui_fatal(&format!("Falha ao iniciar o runtime tokio: {e}"));
                     std::process::exit(1);
                 }
             };
@@ -154,7 +178,8 @@ fn main() {
                 viewport: eframe::egui::ViewportBuilder::default()
                     .with_inner_size([1280.0, 800.0])
                     .with_min_inner_size([900.0, 600.0])
-                    .with_title("Muse Cowork"),
+                    .with_title("Muse Cowork")
+                    .with_icon(app_icon()),
                 ..Default::default()
             };
             let rt_clone = rt.clone();
@@ -163,7 +188,7 @@ fn main() {
                 options,
                 Box::new(move |cc| Ok(Box::new(MuseCoworkApp::new(cc, rt_clone)))),
             ) {
-                eprintln!("[muse-cowork-rs] erro ao iniciar GUI: {e}");
+                gui_fatal(&format!("Erro ao iniciar a janela: {e}"));
                 std::process::exit(1);
             }
         }
@@ -173,4 +198,43 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// Icone da janela: quadrado azul arredondado com um "M" branco, desenhado em pixels (sem arquivo de imagem).
+fn app_icon() -> eframe::egui::IconData {
+    const N: usize = 64;
+    let mut rgba = vec![0u8; N * N * 4];
+    let (blue, white) = ([0x25, 0x63, 0xeb, 0xff], [0xff, 0xff, 0xff, 0xff]);
+    let in_round = |x: f32, y: f32| {
+        let (r, c) = (14.0_f32, N as f32 - 14.0);
+        let (dx, dy) = ((r - x).max(x - c).max(0.0), (r - y).max(y - c).max(0.0));
+        dx * dx + dy * dy <= r * r
+    };
+    // Distancia de um ponto a um segmento: tracos do M com 7 px de largura.
+    let near = |x: f32, y: f32, a: (f32, f32), b: (f32, f32)| {
+        let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+        let t = (((x - a.0) * vx + (y - a.1) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+        let (px, py) = (a.0 + t * vx - x, a.1 + t * vy - y);
+        px * px + py * py <= 3.5 * 3.5
+    };
+    let strokes = [
+        ((19.0, 46.0), (19.0, 18.0)),
+        ((19.0, 18.0), (32.0, 34.0)),
+        ((32.0, 34.0), (45.0, 18.0)),
+        ((45.0, 18.0), (45.0, 46.0)),
+    ];
+    for y in 0..N {
+        for x in 0..N {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let px = if !in_round(fx, fy) {
+                [0, 0, 0, 0]
+            } else if strokes.iter().any(|&(a, b)| near(fx, fy, a, b)) {
+                white
+            } else {
+                blue
+            };
+            rgba[(y * N + x) * 4..][..4].copy_from_slice(&px);
+        }
+    }
+    eframe::egui::IconData { rgba, width: N as u32, height: N as u32 }
 }

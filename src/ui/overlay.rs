@@ -480,7 +480,9 @@ mod win {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                     shown = false;
                 }
-                std::thread::sleep(Duration::from_millis(16));
+                // Sem nada na tela, acorda 10x por segundo em vez de 60: o agente parado nao gasta CPU.
+                let idle = !shown && !pointer_shown && !visible.load(Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(if idle { 100 } else { 16 }));
             }
         }
     }

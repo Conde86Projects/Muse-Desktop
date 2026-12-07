@@ -24,6 +24,13 @@ pub struct AppConfig {
     pub dark_theme: bool,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Sessoes ocultadas pelo usuario ("Remover da lista"): o host nao tem como
+    /// apagar sessao, entao a lista so esconde.
+    #[serde(default)]
+    pub hidden_sessions: Vec<String>,
+    /// Ultimo projeto escolhido na barra lateral: volta selecionado ao reabrir o app.
+    #[serde(default)]
+    pub last_project: Option<String>,
 }
 
 /// Servidor MCP proprio (stdio) configurado pelo usuario.
@@ -45,11 +52,23 @@ impl Default for AppConfig {
             computer_use_level: SafetyLevel::ObserveOnly,
             dark_theme: false,
             mcp_servers: Vec::new(),
+            hidden_sessions: Vec::new(),
+            last_project: None,
         }
     }
 }
 
 impl AppConfig {
+    /// Tira o projeto da lista e esquece-o como ultimo projeto. Devolve o primeiro que sobrou e
+    /// ainda existe no disco: o candidato a ficar escolhido no lugar dele.
+    pub(crate) fn remove_project(&mut self, project: &str) -> Option<String> {
+        self.projects.retain(|p| p != project);
+        if self.last_project.as_deref() == Some(project) {
+            self.last_project = None;
+        }
+        self.projects.iter().find(|p| Path::new(p).exists()).cloned()
+    }
+
     /// JSON dos servidores MCP proprios habilitados, no formato que o
     /// Muse Code espera: {"nome": {"transport": "stdio", "command": "...", "args": [...]}}.
     /// Servidores desabilitados e entradas com nome ou comando vazio sao ignorados.
@@ -69,6 +88,74 @@ impl AppConfig {
             );
         }
         serde_json::Value::Object(map)
+    }
+
+    /// Divide a linha de argumentos como um shell simples: espacos separam,
+    /// `"..."` agrupa (para caminhos com espaco), `\` escapa o proximo
+    /// caractere. Aspas sem fechar valem ate o fim da linha.
+    pub fn split_mcp_args(raw: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut has = false;
+        let mut chars = raw.chars();
+        while let Some(c) = chars.next() {
+            if in_quotes {
+                match c {
+                    '"' => in_quotes = false,
+                    // Dentro de aspas a barra so escapa `"` e `\`: caminho
+                    // Windows (`C:\Tem Pasta\x`) passa intacto.
+                    '\\' => match chars.next() {
+                        Some('"') => {
+                            cur.push('"');
+                            has = true;
+                        }
+                        Some('\\') => {
+                            cur.push('\\');
+                            has = true;
+                        }
+                        Some(n) => {
+                            cur.push('\\');
+                            cur.push(n);
+                            has = true;
+                        }
+                        None => {
+                            cur.push('\\');
+                            has = true;
+                        }
+                    },
+                    _ => {
+                        cur.push(c);
+                        has = true;
+                    }
+                }
+            } else {
+                match c {
+                    '"' => {
+                        in_quotes = true;
+                        has = true;
+                    }
+                    '\\' => {
+                        cur.push(chars.next().unwrap_or('\\'));
+                        has = true;
+                    }
+                    c if c.is_whitespace() => {
+                        if has {
+                            out.push(std::mem::take(&mut cur));
+                            has = false;
+                        }
+                    }
+                    _ => {
+                        cur.push(c);
+                        has = true;
+                    }
+                }
+            }
+        }
+        if has {
+            out.push(cur);
+        }
+        out
     }
 
     /// Adiciona um servidor MCP proprio habilitado. Valida nome e comando
@@ -225,22 +312,34 @@ pub(crate) fn spawn_level_heartbeat(
     });
 }
 
-/// "Observar e agir" nunca volta sozinho: exige a confirmacao de novo a cada execucao.
-pub(crate) fn safe_start_level(saved: SafetyLevel) -> SafetyLevel {
-    match saved {
-        SafetyLevel::ObserveAndAct => SafetyLevel::ObserveOnly,
-        other => other,
-    }
+/// Le a configuracao salva e avisa quando o arquivo existe e nao pôde ser lido:
+/// nesse caso o original e preservado em `config.json.corrupt` antes de usar
+/// os padroes, para o usuario nao perder projetos e servidores sem saber.
+pub(crate) fn load_config_with_warning() -> (AppConfig, Option<String>) {
+    load_config_with_warning_from(&config_file_path())
 }
 
-pub(crate) fn load_config() -> AppConfig {
-    let path = config_file_path();
-    let mut cfg: AppConfig = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+pub(crate) fn load_config_with_warning_from(path: &Path) -> (AppConfig, Option<String>) {
+    let path = path.to_path_buf();
+    let raw = std::fs::read_to_string(&path).ok();
+    let cfg: AppConfig = raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
-    cfg.computer_use_level = safe_start_level(cfg.computer_use_level);
-    cfg
+    // O nivel salvo volta como estava (inclusive "Observar e agir", ja confirmado na primeira vez).
+    let warning = match raw {
+        Some(text) if serde_json::from_str::<AppConfig>(&text).is_err() => {
+            let backup = path.with_extension("json.corrupt");
+            let kept = std::fs::rename(&path, &backup)
+                .map(|_| backup.display().to_string())
+                .unwrap_or_else(|e| format!("(nao foi possivel preservar o original: {e})"));
+            Some(format!(
+                "Não consegui ler as configurações (arquivo inválido); voltei aos padrões. O original foi salvo em {kept}."
+            ))
+        }
+        _ => None,
+    };
+    (cfg, warning)
 }
 
 /// Grava em arquivo temporario e renomeia: uma queda no meio nao deixa o config cortado.
@@ -270,19 +369,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn safe_start_level_never_restores_act() {
-        assert_eq!(
-            safe_start_level(SafetyLevel::ObserveAndAct),
-            SafetyLevel::ObserveOnly
-        );
-        assert_eq!(
-            safe_start_level(SafetyLevel::ObserveOnly),
-            SafetyLevel::ObserveOnly
-        );
-        assert_eq!(safe_start_level(SafetyLevel::Off), SafetyLevel::Off);
-    }
-
-    #[test]
     fn instance_lock_refuses_a_second_holder_and_frees_on_drop() {
         let dir = std::env::temp_dir().join(format!("muse-lock-{}", uuid::Uuid::now_v7()));
         let first = acquire_instance_lock_at(&dir).unwrap();
@@ -292,6 +378,36 @@ mod tests {
         assert!(acquire_instance_lock_at(&dir).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn removing_a_project_forgets_it_and_offers_the_first_one_that_exists() {
+        let dir = std::env::temp_dir().join(format!("muse-rm-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let alive = dir.to_string_lossy().into_owned();
+        let cfg = AppConfig {
+            projects: vec!["C:/atual".into(), "C:/apagada-ha-tempos".into(), alive.clone()],
+            last_project: Some("C:/atual".into()),
+            ..Default::default()
+        };
+        let mut cfg = cfg;
+        assert_eq!(cfg.remove_project("C:/atual"), Some(alive.clone()));
+        assert_eq!(cfg.projects.len(), 2);
+        assert_eq!(cfg.last_project, None);
+        assert_eq!(cfg.remove_project(&alive), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_act_level_comes_back_after_restart() {
+        let dir = std::env::temp_dir().join(format!("muse-act-{}", uuid::Uuid::now_v7()));
+        let path = dir.join("config.json");
+        let cfg = AppConfig { computer_use_level: SafetyLevel::ObserveAndAct, ..Default::default() };
+        save_config_to(&path, &cfg).unwrap();
+        let (back, warning) = load_config_with_warning_from(&path);
+        assert_eq!(back.computer_use_level, SafetyLevel::ObserveAndAct);
+        assert!(warning.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn save_config_writes_whole_file_and_leaves_no_temp() {
         let dir = std::env::temp_dir().join(format!("muse-cfg-{}", uuid::Uuid::now_v7()));
@@ -401,5 +517,39 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("reservado"));
         assert!(cfg.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn split_mcp_args_groups_quotes_and_escapes() {
+        assert!(AppConfig::split_mcp_args("").is_empty());
+        assert_eq!(AppConfig::split_mcp_args("--x -y"), vec!["--x", "-y"]);
+        // Caminho com espaco entre aspas vira um argumento so.
+        assert_eq!(
+            AppConfig::split_mcp_args(r#"-y "C:\My Tools\server.js" --port 8080"#),
+            vec!["-y", r"C:\My Tools\server.js", "--port", "8080"]
+        );
+        assert_eq!(
+            AppConfig::split_mcp_args(r#"a\ b c"#),
+            vec![r"a b", "c"]
+        );
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_and_warns() {
+        let dir = std::env::temp_dir().join(format!("muse-cfg-bad-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{ invalido").unwrap();
+        let (cfg, warning) = load_config_with_warning_from(&path);
+        assert_eq!(cfg.projects, Vec::<String>::new());
+        assert!(warning.is_some());
+        // O original foi preservado e nada valido o sobrescreveu.
+        let backup = path.with_extension("json.corrupt");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "{ invalido"
+        );
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

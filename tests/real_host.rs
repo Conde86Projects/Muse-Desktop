@@ -8,8 +8,8 @@
 //! Cobre handshake, `session/list`, `model/list`, `session/start` e `session/setApprovalMode`. Nao envia turno: isso
 //! gastaria cota do modelo.
 //!
-//! Cada execucao deixa uma sessao `muse-real-*` na lista do Muse: o protocolo nao tem como apagar
-//! sessao, entao apague a mais na mao quando enjoar delas.
+//! O teste reaproveita uma sessao `muse-real-*` existente quando ha (o protocolo nao tem
+//! como apagar sessao); so cria uma nova na primeira execucao.
 
 use std::time::Duration;
 
@@ -39,11 +39,47 @@ async fn real_host_handshake_models_and_session() {
     let (sessions, _) = host.list_sessions(None).await.expect("session/list");
     println!("sessoes existentes: {}", sessions.len());
 
-    let session = host
-        .start_session(workspace.to_str().unwrap(), Some("ask"), None)
-        .await
-        .expect("session/start");
-    println!("sessao criada: {} ({})", session.session_id, session.title);
+    // Reaproveita uma sessao deste teste quando ainda existe: o protocolo nao
+    // tem como apagar sessao, entao criar uma por execucao lota a lista do
+    // Muse. Os ids criados ficam num arquivo no temp do SO entre execucoes.
+    let marker = std::env::temp_dir().join("muse-real-sessions.txt");
+    let known: Vec<String> = std::fs::read_to_string(&marker)
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let reused = known
+        .iter()
+        .find(|id| sessions.iter().any(|s| &s.session_id == *id))
+        .cloned();
+    let session = match reused {
+        Some(id) => {
+            let resumed = host
+                .resume_session(&id, None)
+                .await
+                .expect("session/resume");
+            println!(
+                "sessao reaproveitada: {} ({})",
+                resumed.session_id, resumed.title
+            );
+            resumed
+        }
+        None => {
+            let created = host
+                .start_session(workspace.to_str().unwrap(), Some("ask"), None)
+                .await
+                .expect("session/start");
+            println!("sessao criada: {} ({})", created.session_id, created.title);
+            let mut ids = known;
+            ids.push(created.session_id.clone());
+            let _ = std::fs::write(&marker, ids.join("\n"));
+            created
+        }
+    };
     assert!(!session.session_id.is_empty());
 
     let models = host
