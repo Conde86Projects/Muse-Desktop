@@ -334,6 +334,7 @@ impl MuseCoworkApp {
                     self.host_workspace = Some(workspace);
                     self.poller = Some(poller);
                     self.sessions = sessions;
+                    apply_hidden_filter(&mut self.sessions, &self.config.hidden_sessions);
                     self.models.clear();
                     self.models_for = None;
                     self.banner_error = None;
@@ -1599,6 +1600,7 @@ impl MuseCoworkApp {
         let groups = group_sessions(sessions, &query, chrono::Local::now().fixed_offset());
         let active = self.active_session_id.clone();
         let mut open_session: Option<String> = None;
+        let mut hide_session: Option<String> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1634,10 +1636,12 @@ impl MuseCoworkApp {
                             }
                             for s in list {
                                 let is_active = active.as_deref() == Some(s.session_id.as_str());
+                                // Uma linha so (o host usa o texto do pedido inteiro como titulo).
+                                let short = session_row_title(&s.title);
                                 let label = if s.running {
-                                    format!("{}  (em andamento)", s.title)
+                                    format!("{short}  (em andamento)")
                                 } else {
-                                    s.title.clone()
+                                    short
                                 };
                                 // Item de sessao com 40 px de altura (skill ui_design_system).
                                 let resp = ui.add_sized(
@@ -1647,14 +1651,40 @@ impl MuseCoworkApp {
                                         egui::RichText::new(label).small(),
                                     ),
                                 );
+                                let resp = if s.title.chars().count() > 50 || s.title.contains('\n') {
+                                    resp.on_hover_text(&s.title)
+                                } else {
+                                    resp
+                                };
                                 if resp.clicked() {
                                     open_session = Some(s.session_id.clone());
                                 }
+                                resp.context_menu(|ui| {
+                                    if ui.button("Copiar ID").clicked() {
+                                        ui.ctx().copy_text(s.session_id.clone());
+                                        ui.close_menu();
+                                    }
+                                    // O host nao apaga sessao; esconder daqui e o melhor possivel.
+                                    if ui.button("Remover da lista").clicked() {
+                                        hide_session = Some(s.session_id.clone());
+                                        ui.close_menu();
+                                    }
+                                });
                             }
                         }
                     });
                 }
             });
+        if let Some(id) = hide_session {
+            if !self.config.hidden_sessions.contains(&id) {
+                self.config.hidden_sessions.push(id.clone());
+                self.persist_config();
+            }
+            self.sessions.retain(|s| s.session_id != id);
+            if self.active_session_id.as_deref() == Some(id.as_str()) {
+                self.active_session_id = None;
+            }
+        }
         if let Some(id) = open_session {
             // Guarda so a sessao nova, a anterior e as que rodam; o resto recarrega ao voltar.
             let previous = self.active_session_id.clone();
@@ -2873,6 +2903,20 @@ struct DayGroup<'a> {
 
 /// Filtra por titulo, ordena da mais recente para a mais antiga e agrupa por dia e projeto.
 /// So devolve os dias que tem sessoes.
+/// Tira da lista as sessoes que o usuario ocultou ("Remover da lista").
+fn apply_hidden_filter(sessions: &mut Vec<SessionInfo>, hidden: &[String]) {
+    sessions.retain(|s| !hidden.contains(&s.session_id));
+}
+
+/// Titulo da linha na barra lateral: so a primeira linha, no maximo 50 caracteres.
+fn session_row_title(title: &str) -> String {
+    let first = title.lines().next().unwrap_or("").trim();
+    if first.is_empty() {
+        return "Sessão".to_string();
+    }
+    truncate_summary(first, 50)
+}
+
 fn group_sessions<'a>(
     sessions: &'a [SessionInfo],
     query: &str,
@@ -3222,6 +3266,29 @@ mod tests {
         t.stopping_sessions.insert("s2".into());
         t.start_failed("s2", id);
         assert!(!t.is_running("s2") && t.stopping_sessions.is_empty());
+    }
+
+    #[test]
+    fn hidden_sessions_leave_the_list_and_titles_fit_one_line() {
+        let mk = |id: &str| SessionInfo {
+            session_id: id.into(),
+            title: "t".into(),
+            status: String::new(),
+            running: false,
+            approval_mode: None,
+            model: None,
+            workspace_root: None,
+            updated_at: None,
+        };
+        let mut v = vec![mk("a"), mk("b")];
+        super::apply_hidden_filter(&mut v, &["a".to_string()]);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].session_id, "b");
+        assert_eq!(super::session_row_title("primeira
+segunda"), "primeira");
+        assert!(super::session_row_title(&"x".repeat(80)).chars().count() <= 51);
+        assert_eq!(super::session_row_title("  
+"), "Sessão");
     }
 
     #[test]
