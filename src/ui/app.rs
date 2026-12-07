@@ -38,7 +38,7 @@ use super::chat::{
     SentDraft, MAX_RECONNECTS, MODELS_ERROR_PREFIX, STABLE_HOST,
 };
 use super::theme::{
-    accent_blue, accent_emerald, accent_ink, bg_elevated, bg_panel, bg_root, border_control,
+    accent_blue, accent_emerald, accent_link, accent_ink, bg_elevated, bg_panel, bg_root, border_control,
     border_subtle, danger_red, danger_tint, ghost_button, hover_fill, press_fill,
     primary_button, secondary_button, text_muted, warn_amber,
     TOOL_OUTPUT_PREVIEW_CHARS,
@@ -1597,7 +1597,10 @@ impl MuseCoworkApp {
         }
         let sessions = &self.sessions;
         let query = self.session_filter.trim().to_lowercase();
-        let groups = group_sessions(sessions, &query, chrono::Local::now().fixed_offset());
+        let groups = group_sessions(sessions, &query, self.selected_project.as_deref());
+        let chosen = self.selected_project.clone();
+        let known = self.config.projects.clone();
+        let mut pick_project_root: Option<String> = None;
         let active = self.active_session_id.clone();
         let mut open_session: Option<String> = None;
         let mut hide_session: Option<String> = None;
@@ -1618,23 +1621,27 @@ impl MuseCoworkApp {
                     );
                 }
                 for g in &groups {
-                    let total: usize = g.projects.iter().map(|(_, l)| l.len()).sum();
-                    // Hoje aberto, os outros recolhidos; numa busca tudo abre para mostrar os achados.
-                    egui::CollapsingHeader::new(
-                        egui::RichText::new(format!("{}  {total}", g.bucket.label()))
-                            .strong()
-                            .small(),
-                    )
-                    .id_salt(("day_group", g.bucket.label()))
-                    .default_open(g.bucket == DayBucket::Today)
-                    .open(if query.is_empty() { None } else { Some(true) })
-                    .show(ui, |ui| {
-                        let several = g.projects.len() > 1;
-                        for (project, list) in &g.projects {
-                            if several {
-                                ui.label(egui::RichText::new(project).small().color(text_muted()));
-                            }
-                            for s in list {
+                    let is_chosen = match (&g.root, &chosen) {
+                        (Some(r), Some(c)) => root_key(r) == root_key(c),
+                        _ => false,
+                    };
+                    // O projeto escolhido abre e leva um ponto azul; numa busca tudo abre para mostrar os achados.
+                    let title = format!(
+                        "{}{}  {}",
+                        if is_chosen { "● " } else { "" },
+                        g.name,
+                        g.sessions.len()
+                    );
+                    let mut head = egui::RichText::new(title).strong().small();
+                    if is_chosen {
+                        head = head.color(accent_link());
+                    }
+                    let resp = egui::CollapsingHeader::new(head)
+                        .id_salt(("project_group", root_key(g.root.as_deref().unwrap_or(""))))
+                        .default_open(is_chosen)
+                        .open(if query.is_empty() { None } else { Some(true) })
+                        .show(ui, |ui| {
+                            for s in &g.sessions {
                                 let is_active = active.as_deref() == Some(s.session_id.as_str());
                                 // Uma linha so (o host usa o texto do pedido inteiro como titulo).
                                 let short = session_row_title(&s.title);
@@ -1671,10 +1678,22 @@ impl MuseCoworkApp {
                                     }
                                 });
                             }
+                        });
+                    // Clicar no nome do projeto o escolhe (se for um projeto da lista).
+                    if resp.header_response.clicked() {
+                        if let Some(r) = &g.root {
+                            if let Some(k) = known.iter().find(|k| root_key(k) == root_key(r)) {
+                                pick_project_root = Some(k.clone());
+                            }
                         }
-                    });
+                    }
                 }
             });
+        if let Some(p) = pick_project_root {
+            if self.selected_project.as_deref() != Some(p.as_str()) {
+                self.select_project(p);
+            }
+        }
         if let Some(id) = hide_session {
             if !self.config.hidden_sessions.contains(&id) {
                 self.config.hidden_sessions.push(id.clone());
@@ -2860,49 +2879,6 @@ fn status_dot(ui: &mut egui::Ui, on: bool) {
     ui.painter().circle_filled(rect.center(), 4.0, color);
 }
 
-/// Ultimo componente do caminho, para nao mostrar a pasta inteira na barra lateral.
-/// Faixa de dia de uma sessao na barra lateral, no fuso local do usuario.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DayBucket {
-    Today,
-    Yesterday,
-    Earlier,
-}
-
-impl DayBucket {
-    const ALL: [DayBucket; 3] = [DayBucket::Today, DayBucket::Yesterday, DayBucket::Earlier];
-
-    fn label(self) -> &'static str {
-        match self {
-            DayBucket::Today => "Hoje",
-            DayBucket::Yesterday => "Ontem",
-            DayBucket::Earlier => "Anteriores",
-        }
-    }
-}
-
-/// `updated_at` e RFC 3339 em UTC; o dia vale no fuso de `now` (as 21h no Brasil o UTC ja e
-/// o dia seguinte). Sem data (sessao recem-criada) conta como hoje.
-fn day_bucket(updated_at: Option<&str>, now: chrono::DateTime<chrono::FixedOffset>) -> DayBucket {
-    let Some(ts) = updated_at.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else {
-        return DayBucket::Today;
-    };
-    let day = ts.with_timezone(now.offset()).date_naive();
-    match (now.date_naive() - day).num_days() {
-        d if d <= 0 => DayBucket::Today,
-        1 => DayBucket::Yesterday,
-        _ => DayBucket::Earlier,
-    }
-}
-
-/// Sessoes de um dia, repartidas por projeto na ordem em que aparecem.
-struct DayGroup<'a> {
-    bucket: DayBucket,
-    projects: Vec<(String, Vec<&'a SessionInfo>)>,
-}
-
-/// Filtra por titulo, ordena da mais recente para a mais antiga e agrupa por dia e projeto.
-/// So devolve os dias que tem sessoes.
 /// Tira da lista as sessoes que o usuario ocultou ("Remover da lista").
 fn apply_hidden_filter(sessions: &mut Vec<SessionInfo>, hidden: &[String]) {
     sessions.retain(|s| !hidden.contains(&s.session_id));
@@ -2917,11 +2893,26 @@ fn session_row_title(title: &str) -> String {
     truncate_summary(first, 50)
 }
 
+/// Sessoes de um projeto na barra lateral.
+struct ProjectGroup<'a> {
+    name: String,
+    /// Pasta do projeto como o host a informou (`None` = sessoes sem projeto).
+    root: Option<String>,
+    sessions: Vec<&'a SessionInfo>,
+}
+
+/// Mesma pasta, ignorando maiusculas, `\` x `/` e barra final.
+fn root_key(path: &str) -> String {
+    path.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// Filtra por titulo, ordena da mais recente para a mais antiga e agrupa por projeto. O projeto
+/// escolhido vem primeiro; os outros, pelo que teve sessao mais recente. So devolve projetos com sessoes.
 fn group_sessions<'a>(
     sessions: &'a [SessionInfo],
     query: &str,
-    now: chrono::DateTime<chrono::FixedOffset>,
-) -> Vec<DayGroup<'a>> {
+    chosen: Option<&str>,
+) -> Vec<ProjectGroup<'a>> {
     let query = query.trim().to_lowercase();
     let mut shown: Vec<&SessionInfo> = sessions
         .iter()
@@ -2932,27 +2923,26 @@ fn group_sessions<'a>(
         let key = |s: &SessionInfo| s.updated_at.clone().unwrap_or_else(|| "9".to_string());
         key(b).cmp(&key(a))
     });
-    DayBucket::ALL
-        .into_iter()
-        .filter_map(|bucket| {
-            let mut projects: Vec<(String, Vec<&SessionInfo>)> = Vec::new();
-            for s in shown
-                .iter()
-                .filter(|s| day_bucket(s.updated_at.as_deref(), now) == bucket)
-            {
-                let name = s
-                    .workspace_root
-                    .as_deref()
-                    .map(project_name)
-                    .unwrap_or_else(|| "Sem projeto".to_string());
-                match projects.iter_mut().find(|(n, _)| *n == name) {
-                    Some((_, list)) => list.push(s),
-                    None => projects.push((name, vec![s])),
-                }
-            }
-            (!projects.is_empty()).then_some(DayGroup { bucket, projects })
-        })
-        .collect()
+    let mut groups: Vec<(String, ProjectGroup<'a>)> = Vec::new();
+    for s in shown {
+        let root = s.workspace_root.as_deref();
+        let key = root.map(root_key).unwrap_or_default();
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, g)) => g.sessions.push(s),
+            None => groups.push((
+                key,
+                ProjectGroup {
+                    name: root.map_or_else(|| "Sem projeto".to_string(), project_name),
+                    root: root.map(str::to_string),
+                    sessions: vec![s],
+                },
+            )),
+        }
+    }
+    // Ordenacao estavel: so o escolhido sobe; o resto fica na ordem da sessao mais recente.
+    let chosen = chosen.map(root_key);
+    groups.sort_by_key(|(k, _)| chosen.as_deref() != Some(k.as_str()));
+    groups.into_iter().map(|(_, g)| g).collect()
 }
 
 fn project_name(path: &str) -> String {
@@ -3601,68 +3591,28 @@ segunda"), "primeira");
         }
     }
 
-    fn brasilia_now() -> chrono::DateTime<chrono::FixedOffset> {
-        // 5 dez 2026, 23:00 em UTC-3 (= 6 dez 02:00 UTC).
-        chrono::DateTime::parse_from_rfc3339("2026-12-05T23:00:00-03:00").unwrap()
-    }
-
     #[test]
-    fn day_buckets_follow_the_local_calendar_day_not_utc() {
-        let now = brasilia_now();
-        // 02:30 UTC de 6/12 ainda e 5/12 em Brasilia: hoje.
-        assert_eq!(
-            day_bucket(Some("2026-12-06T02:30:00Z"), now),
-            DayBucket::Today
-        );
-        // 02:00 UTC de 5/12 e 23:00 de 4/12 em Brasilia: ontem.
-        assert_eq!(
-            day_bucket(Some("2026-12-05T02:00:00Z"), now),
-            DayBucket::Yesterday
-        );
-        assert_eq!(
-            day_bucket(Some("2026-12-01T12:00:00Z"), now),
-            DayBucket::Earlier
-        );
-        // Sem data, ou data ilegivel: sessao recem-criada, conta como hoje.
-        assert_eq!(day_bucket(None, now), DayBucket::Today);
-        assert_eq!(day_bucket(Some("lixo"), now), DayBucket::Today);
-    }
-
-    #[test]
-    fn sessions_group_by_day_then_project_newest_first_and_skip_empty_days() {
-        // Caminhos com `/`: `Path::file_name` so separa por `\` no Windows, e
-        // este teste roda no Linux tambem. O agrupamento usa o nome da pasta.
+    fn sessions_group_by_project_chosen_first_newest_first() {
+        // Caminhos com `/`: `Path::file_name` so separa por `\` no Windows, e este teste roda no Linux tambem.
         let sessions = vec![
             session("a", "antiga", "C:/p/Alfa", Some("2026-11-20T10:00:00Z")),
-            session("b", "hoje alfa", "C:/p/Alfa", Some("2026-12-05T20:00:00Z")),
-            session("c", "hoje beta", "C:/p/Beta", Some("2026-12-05T21:00:00Z")),
-            session(
-                "d",
-                "hoje alfa 2",
-                "C:/p/Alfa",
-                Some("2026-12-05T22:00:00Z"),
-            ),
+            session("b", "alfa", "C:/p/Alfa", Some("2026-12-05T20:00:00Z")),
+            session("c", "beta", "C:/p/Beta", Some("2026-12-05T21:00:00Z")),
+            session("d", "alfa 2", "C:/p/Alfa/", Some("2026-12-05T22:00:00Z")),
             session("e", "nova", "C:/p/Beta", None),
         ];
-        let groups = group_sessions(&sessions, "", brasilia_now());
-        assert_eq!(groups.len(), 2, "ontem nao tem sessoes e some");
-        assert_eq!(groups[0].bucket, DayBucket::Today);
-        // A sem data (e) vem primeiro; depois a mais recente.
-        let today: Vec<(&str, Vec<&str>)> = groups[0]
-            .projects
-            .iter()
-            .map(|(n, l)| {
-                (
-                    n.as_str(),
-                    l.iter().map(|s| s.session_id.as_str()).collect(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            today,
-            vec![("Beta", vec!["e", "c"]), ("Alfa", vec!["d", "b"])]
-        );
-        assert_eq!(groups[1].bucket, DayBucket::Earlier);
+        let ids = |g: &super::ProjectGroup| -> Vec<String> {
+            g.sessions.iter().map(|s| s.session_id.clone()).collect()
+        };
+        // Sem escolhido: pelo projeto com a sessao mais nova (a sem data, "e", e do Beta).
+        let groups = group_sessions(&sessions, "", None);
+        assert_eq!(groups.len(), 2, "a mesma pasta escrita de outro jeito e um projeto so");
+        assert_eq!(groups[0].name, "Beta");
+        assert_eq!(ids(&groups[0]), vec!["e", "c"]);
+        assert_eq!(ids(&groups[1]), vec!["d", "b", "a"]);
+        // Escolhido sobe, mesmo escrito com outras maiusculas.
+        let groups = group_sessions(&sessions, "", Some("c:/p/ALFA"));
+        assert_eq!(groups[0].name, "Alfa");
     }
 
     #[test]
@@ -3681,9 +3631,9 @@ segunda"), "primeira");
                 Some("2026-12-05T20:00:00Z"),
             ),
         ];
-        let groups = group_sessions(&sessions, "  login ", brasilia_now());
+        let groups = group_sessions(&sessions, "  login ", None);
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].projects[0].1.len(), 1);
-        assert!(group_sessions(&sessions, "zzz", brasilia_now()).is_empty());
+        assert_eq!(groups[0].sessions.len(), 1);
+        assert!(group_sessions(&sessions, "zzz", None).is_empty());
     }
 }
