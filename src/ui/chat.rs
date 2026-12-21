@@ -20,11 +20,25 @@ use crate::protocol::worktree;
 pub(crate) fn screen_mcp_servers(level_file: &Path) -> Result<Value, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("Não foi possível localizar o executável atual para o MCP: {e}"))?;
+    let mut args = vec![
+        "--mcp-screen".to_string(),
+        "--level-file".to_string(),
+        level_file.to_string_lossy().to_string(),
+    ];
+    // O host pode lancar o servidor com o ambiente limpo, sem `DISPLAY`: no Linux a captura e o
+    // clique falhariam. Por isso o app repassa, por argumento, as variaveis da tela que ele tem.
+    // (No Windows essas variaveis nao existem e nada e repassado; sem `cfg`, o Windows tambem compila o trecho.)
+    for key in crate::mcp::screen_server::DISPLAY_ENV_VARS {
+        if let Some(value) = std::env::var_os(key).and_then(|v| v.into_string().ok()) {
+            args.push("--env".to_string());
+            args.push(format!("{key}={value}"));
+        }
+    }
     Ok(json!({
         "muse-cowork-screen": {
             "transport": "stdio",
             "command": exe.to_string_lossy().to_string(),
-            "args": ["--mcp-screen", "--level-file", level_file.to_string_lossy().to_string()]
+            "args": args
         }
     }))
 }

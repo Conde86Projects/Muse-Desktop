@@ -18,6 +18,22 @@ pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_SCREENSHOT_WIDTH: u32 = 1280;
 pub const JPEG_QUALITY: u8 = 80;
 pub const MAX_TYPE_TEXT_CHARS: usize = 10_000;
+/// Variaveis do ambiente grafico que o app repassa ao servidor de tela (`--env CHAVE=VALOR`).
+/// So estas: o argumento nao pode virar um jeito de mudar o ambiente do processo a vontade.
+pub const DISPLAY_ENV_VARS: [&str; 5] = [
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
+/// Separa `CHAVE=VALOR` de `--env`; `None` se a chave nao for uma das permitidas ou o valor for vazio.
+pub fn parse_display_env(pair: &str) -> Option<(&str, &str)> {
+    let (key, value) = pair.split_once('=')?;
+    (DISPLAY_ENV_VARS.contains(&key) && !value.is_empty()).then_some((key, value))
+}
+
 /// Teto de `wait` e do `settle_ms` das acoes.
 pub const MAX_WAIT_MS: u64 = 10_000;
 
@@ -2140,6 +2156,19 @@ mod tests {
         let mut obs = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
         assert_eq!(call(&mut obs, "test_start", json!({"name": "x"}))["result"]["isError"], true);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn env_argument_only_accepts_display_variables() {
+        assert_eq!(parse_display_env("DISPLAY=:0"), Some(("DISPLAY", ":0")));
+        assert_eq!(
+            parse_display_env("XDG_RUNTIME_DIR=/run/user/1000"),
+            Some(("XDG_RUNTIME_DIR", "/run/user/1000"))
+        );
+        assert_eq!(parse_display_env("PATH=/tmp/x"), None);
+        assert_eq!(parse_display_env("LD_PRELOAD=/x.so"), None);
+        assert_eq!(parse_display_env("DISPLAY="), None);
+        assert_eq!(parse_display_env("DISPLAY"), None);
     }
 
     #[test]

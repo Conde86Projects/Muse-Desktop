@@ -49,6 +49,18 @@ fn parse_args() -> Result<CliMode, String> {
                     .ok_or_else(|| format!("nivel invalido '{raw}' (use off|observe|act)"))?;
                 i += 2;
             }
+            "--env" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "falta CHAVE=VALOR apos --env".to_string())?;
+                let (key, value) = muse_cowork_rs::mcp::screen_server::parse_display_env(raw)
+                    .ok_or_else(|| format!("--env aceita so variaveis da tela: {raw}"))?;
+                // Ainda no inicio do processo, antes de qualquer thread: so repassa o que falta.
+                if std::env::var_os(key).is_none() {
+                    std::env::set_var(key, value);
+                }
+                i += 2;
+            }
             "--level-file" => {
                 let raw = args
                     .get(i + 1)
