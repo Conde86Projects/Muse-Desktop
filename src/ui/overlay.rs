@@ -39,7 +39,7 @@ impl AgentOverlay {
 
 /// Lado (px) do quadrado do ponteiro; a ponta da seta fica no centro.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) const POINTER_SIZE: usize = 128;
+pub(crate) const POINTER_SIZE: usize = 64;
 #[cfg_attr(not(windows), allow(dead_code))]
 const CENTER: f32 = POINTER_SIZE as f32 / 2.0;
 /// Seta classica de cursor, em unidades de 1 px a escala 1, com a ponta em (0, 0).
@@ -54,7 +54,7 @@ const ARROW: [(f32, f32); 7] = [
     (13.0, 12.5),
 ];
 #[cfg_attr(not(windows), allow(dead_code))]
-const ARROW_SCALE: f32 = 3.0;
+const ARROW_SCALE: f32 = 1.4;
 /// Tempo (s) do glide ate o novo ponto, do anel e total do ponteiro na tela.
 /// O ponteiro fica 3 s na tela depois do clique para dar tempo de ver onde
 /// o agente clicou, importante nos testes precisos do Molaris e do uStudio.
@@ -157,8 +157,8 @@ pub(crate) fn render_ring(buf: &mut [u8], t: f32) {
                     continue;
                 }
                 let p = rt / RING_S;
-                let radius = 6.0 + 52.0 * ease_out(p);
-                let thick = 3.0 * (1.0 - p) + 1.0;
+                let radius = 4.0 + 24.0 * ease_out(p);
+                let thick = 2.0 * (1.0 - p) + 1.0;
                 let cov = (thick / 2.0 + 0.5 - (d - radius).abs()).clamp(0.0, 1.0);
                 alpha += cov * (1.0 - p) * strength * 0.9;
                 // brilho suave dentro do anel

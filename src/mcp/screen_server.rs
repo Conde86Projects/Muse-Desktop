@@ -145,6 +145,33 @@ pub struct KeyCombo {
 }
 
 /// Faz o parse de combinacoes de teclas como `Enter`, `ctrl+c`, `ctrl+shift+t`, `alt+f4`.
+/// Tecla para segurar apertada: um modificador (`shift`, `ctrl`...) ou uma tecla comum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldKey {
+    Modifier(ModifierKey),
+    Key(KeyToken),
+}
+
+/// Uma tecla so, sem combinacao: `w`, `up`, `space`, `shift`. Para varias ao mesmo tempo, mande varias.
+pub fn parse_hold_key(raw: &str) -> Result<HoldKey, ScreenError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Ok(HoldKey::Modifier(ModifierKey::Ctrl)),
+        "shift" => Ok(HoldKey::Modifier(ModifierKey::Shift)),
+        "alt" | "option" => Ok(HoldKey::Modifier(ModifierKey::Alt)),
+        "meta" | "win" | "super" | "cmd" | "command" => Ok(HoldKey::Modifier(ModifierKey::Meta)),
+        _ => {
+            let combo = parse_key_combo(raw)?;
+            if combo.modifiers.is_empty() {
+                Ok(HoldKey::Key(combo.key))
+            } else {
+                Err(ScreenError::InvalidInput(format!(
+                    "'{raw}': mande cada tecla separada (ex.: [\"shift\", \"w\"])"
+                )))
+            }
+        }
+    }
+}
+
 pub fn parse_key_combo(raw: &str) -> Result<KeyCombo, ScreenError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -353,6 +380,19 @@ pub trait InputDriver: Send {
         keep_going: &dyn Fn() -> bool,
     ) -> Result<usize, ScreenError>;
     fn key_press(&mut self, combo: &KeyCombo) -> Result<(), ScreenError>;
+    /// Move o cursor ate o ponto, sem clicar (passar o mouse por cima).
+    fn mouse_move(&mut self, _x: i32, _y: i32) -> Result<(), ScreenError> {
+        Err(ScreenError::PlatformUnsupported("mover o mouse nao suportado".to_string()))
+    }
+    /// Segura o botao no ponto por `ms` e solta (clicar e segurar).
+    fn mouse_hold(&mut self, _x: i32, _y: i32, _button: MouseButton, _ms: u64) -> Result<(), ScreenError> {
+        Err(ScreenError::PlatformUnsupported("segurar o botao nao suportado".to_string()))
+    }
+    /// Segura todas as teclas apertadas por `ms` e solta (andar em jogo, mover um personagem).
+    /// Para antes se `keep_going` devolver `false`; as teclas sao sempre soltas.
+    fn key_hold(&mut self, _keys: &[HoldKey], _ms: u64, _keep_going: &dyn Fn() -> bool) -> Result<(), ScreenError> {
+        Err(ScreenError::PlatformUnsupported("segurar teclas nao suportado".to_string()))
+    }
     /// Duplo clique com o botao esquerdo (dois cliques rapidos no mesmo ponto).
     fn mouse_double_click(&mut self, _x: i32, _y: i32) -> Result<(), ScreenError> {
         Err(ScreenError::PlatformUnsupported("duplo clique nao suportado".to_string()))
@@ -449,6 +489,50 @@ impl EnigoInputDriver {
     }
 }
 
+/// Tecla do `enigo` para uma tecla do protocolo.
+fn token_to_key(token: &KeyToken) -> enigo::Key {
+    use enigo::Key;
+    match *token {
+        KeyToken::Enter => Key::Return,
+        KeyToken::Escape => Key::Escape,
+        KeyToken::Tab => Key::Tab,
+        KeyToken::Backspace => Key::Backspace,
+        KeyToken::Delete => Key::Delete,
+        KeyToken::Space => Key::Space,
+        KeyToken::Up => Key::UpArrow,
+        KeyToken::Down => Key::DownArrow,
+        KeyToken::Left => Key::LeftArrow,
+        KeyToken::Right => Key::RightArrow,
+        KeyToken::Home => Key::Home,
+        KeyToken::End => Key::End,
+        KeyToken::PageUp => Key::PageUp,
+        KeyToken::PageDown => Key::PageDown,
+        KeyToken::Function(1) => Key::F1,
+        KeyToken::Function(2) => Key::F2,
+        KeyToken::Function(3) => Key::F3,
+        KeyToken::Function(4) => Key::F4,
+        KeyToken::Function(5) => Key::F5,
+        KeyToken::Function(6) => Key::F6,
+        KeyToken::Function(7) => Key::F7,
+        KeyToken::Function(8) => Key::F8,
+        KeyToken::Function(9) => Key::F9,
+        KeyToken::Function(10) => Key::F10,
+        KeyToken::Function(11) => Key::F11,
+        KeyToken::Function(_) => Key::F12,
+        KeyToken::Char(c) => Key::Unicode(c),
+    }
+}
+
+fn modifier_to_key(m: &ModifierKey) -> enigo::Key {
+    use enigo::Key;
+    match m {
+        ModifierKey::Ctrl => Key::Control,
+        ModifierKey::Shift => Key::Shift,
+        ModifierKey::Alt => Key::Alt,
+        ModifierKey::Meta => Key::Meta,
+    }
+}
+
 /// Desliza o cursor de onde ele esta ate (x, y), em passos, e espera o alvo assentar.
 fn glide_to(enigo: &mut enigo::Enigo, x: i32, y: i32) -> Result<(), ScreenError> {
     use enigo::{Coordinate, Mouse};
@@ -473,6 +557,65 @@ fn glide_to(enigo: &mut enigo::Enigo, x: i32, y: i32) -> Result<(), ScreenError>
 }
 
 impl InputDriver for EnigoInputDriver {
+    fn mouse_move(&mut self, x: i32, y: i32) -> Result<(), ScreenError> {
+        let mut enigo = Self::open()?;
+        glide_to(&mut enigo, x, y)
+    }
+
+    fn mouse_hold(&mut self, x: i32, y: i32, button: MouseButton, ms: u64) -> Result<(), ScreenError> {
+        use enigo::{Button, Direction, Mouse};
+        let mut enigo = Self::open()?;
+        glide_to(&mut enigo, x, y)?;
+        let btn = match button {
+            MouseButton::Left => Button::Left,
+            MouseButton::Right => Button::Right,
+            MouseButton::Middle => Button::Middle,
+        };
+        enigo
+            .button(btn, Direction::Press)
+            .map_err(|e| ScreenError::InputFailed(e.to_string()))?;
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        // Solta sempre: o botao nao pode ficar preso.
+        enigo
+            .button(btn, Direction::Release)
+            .map_err(|e| ScreenError::InputFailed(e.to_string()))
+    }
+
+    fn key_hold(&mut self, keys: &[HoldKey], ms: u64, keep_going: &dyn Fn() -> bool) -> Result<(), ScreenError> {
+        use enigo::{Direction, Keyboard};
+        let mut enigo = Self::open()?;
+        let mut pressed = Vec::new();
+        let mut result = Ok(());
+        for k in keys {
+            let key = match k {
+                HoldKey::Modifier(m) => modifier_to_key(m),
+                HoldKey::Key(t) => token_to_key(t),
+            };
+            match enigo.key(key, Direction::Press) {
+                Ok(()) => pressed.push(key),
+                Err(e) => {
+                    result = Err(ScreenError::InputFailed(e.to_string()));
+                    break;
+                }
+            }
+        }
+        if result.is_ok() {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while keep_going() {
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+            }
+        }
+        // Solta tudo, mesmo se uma tecla falhou ou o nivel foi revogado.
+        for k in pressed.iter().rev() {
+            let _ = enigo.key(*k, Direction::Release);
+        }
+        result
+    }
+
     fn mouse_double_click(&mut self, x: i32, y: i32) -> Result<(), ScreenError> {
         use enigo::{Button, Direction, Mouse};
         let mut enigo = Self::open()?;
@@ -563,46 +706,9 @@ impl InputDriver for EnigoInputDriver {
         use enigo::{Direction, Key, Keyboard};
         let mut enigo = Self::open()?;
 
-        let mod_keys: Vec<Key> = combo
-            .modifiers
-            .iter()
-            .map(|m| match m {
-                ModifierKey::Ctrl => Key::Control,
-                ModifierKey::Shift => Key::Shift,
-                ModifierKey::Alt => Key::Alt,
-                ModifierKey::Meta => Key::Meta,
-            })
-            .collect();
+        let mod_keys: Vec<Key> = combo.modifiers.iter().map(modifier_to_key).collect();
 
-        let main_key = match combo.key {
-            KeyToken::Enter => Key::Return,
-            KeyToken::Escape => Key::Escape,
-            KeyToken::Tab => Key::Tab,
-            KeyToken::Backspace => Key::Backspace,
-            KeyToken::Delete => Key::Delete,
-            KeyToken::Space => Key::Space,
-            KeyToken::Up => Key::UpArrow,
-            KeyToken::Down => Key::DownArrow,
-            KeyToken::Left => Key::LeftArrow,
-            KeyToken::Right => Key::RightArrow,
-            KeyToken::Home => Key::Home,
-            KeyToken::End => Key::End,
-            KeyToken::PageUp => Key::PageUp,
-            KeyToken::PageDown => Key::PageDown,
-            KeyToken::Function(1) => Key::F1,
-            KeyToken::Function(2) => Key::F2,
-            KeyToken::Function(3) => Key::F3,
-            KeyToken::Function(4) => Key::F4,
-            KeyToken::Function(5) => Key::F5,
-            KeyToken::Function(6) => Key::F6,
-            KeyToken::Function(7) => Key::F7,
-            KeyToken::Function(8) => Key::F8,
-            KeyToken::Function(9) => Key::F9,
-            KeyToken::Function(10) => Key::F10,
-            KeyToken::Function(11) => Key::F11,
-            KeyToken::Function(_) => Key::F12,
-            KeyToken::Char(c) => Key::Unicode(c),
-        };
+        let main_key = token_to_key(&combo.key);
 
         // Solta sempre o que foi pressionado, mesmo se uma tecla falhar no meio.
         let mut pressed = Vec::new();
@@ -940,7 +1046,7 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             "take_screenshot" => self.call_take_screenshot(&args),
             "wait" => self.call_wait(&args),
             "zoom" => self.call_zoom(&args),
-            "mouse_click" | "mouse_scroll" | "mouse_drag" | "type_text" | "key_press"
+            "mouse_click" | "mouse_move" | "mouse_scroll" | "mouse_drag" | "type_text" | "key_press" | "key_hold"
             | "test_start" | "test_step" | "test_result" | "test_finish" => {
                 if level != SafetyLevel::ObserveAndAct {
                     return tool_error("acao de input bloqueada no nivel 'observe' (requer 'act')");
@@ -951,6 +1057,8 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
                     "test_step" => self.call_test_step(&args),
                     "test_result" => self.call_test_result(&args),
                     "test_finish" => self.call_test_finish(&args),
+                    "mouse_move" => self.call_mouse_move(&args),
+                    "key_hold" => self.call_key_hold(&args),
                     "mouse_scroll" => self.call_mouse_scroll(&args),
                     "mouse_drag" => self.call_mouse_drag(&args),
                     "type_text" => self.call_type_text(&args),
@@ -1059,11 +1167,14 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
 
         let double = args.get("double").and_then(Value::as_bool).unwrap_or(false);
         let (ax, ay) = (rx.saturating_add(origin.0), ry.saturating_add(origin.1));
+        let hold_ms = args.get("hold_ms").and_then(Value::as_u64).unwrap_or(0).min(MAX_WAIT_MS);
         let done = if double {
-            if button != MouseButton::Left {
-                return tool_error("duplo clique so existe com o botao esquerdo");
+            if button != MouseButton::Left || hold_ms > 0 {
+                return tool_error("duplo clique so existe com o botao esquerdo e sem 'hold_ms'");
             }
             self.input.mouse_double_click(ax, ay)
+        } else if hold_ms > 0 {
+            self.input.mouse_hold(ax, ay, button, hold_ms)
         } else {
             self.input.mouse_click(ax, ay, button)
         };
@@ -1075,7 +1186,13 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             rx.saturating_add(origin.0),
             ry.saturating_add(origin.1),
         );
-        let kind = if double { "duplo clique" } else { "clique" };
+        let kind = if double {
+            "duplo clique"
+        } else if hold_ms > 0 {
+            "clique segurado"
+        } else {
+            "clique"
+        };
         let done = json!({
             "content": [{"type": "text", "text": format!("{kind} {button_str} em ({rx}, {ry})")}],
             "isError": false
@@ -1256,13 +1373,8 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
         // continuar ate o fim — e a resposta diz quantos caracteres sairam.
         // Copia o necesario para o fechamento nao pedir `self` emprestado
         // junto com o driver de input.
-        let level_file = self.config.level_file.clone();
-        let initial = self.config.initial_level;
-        let keep_going = move || match &level_file {
-            Some(path) => read_level_file_fail_closed(path) == SafetyLevel::ObserveAndAct,
-            None => initial == SafetyLevel::ObserveAndAct,
-        };
-        match self.input.type_text(text, &keep_going) {
+        let keep_going = self.act_level_check();
+        match self.input.type_text(text, &*keep_going) {
             Ok(n) if n >= total => json!({
                 "content": [{"type": "text", "text": format!("digitado {total} caracteres")}],
                 "isError": false
@@ -1272,6 +1384,68 @@ impl<C: ScreenCapture, I: InputDriver> ScreenMcpServer<C, I> {
             )),
             Err(e) => tool_error(&e.to_string()),
         }
+    }
+
+    /// Confere, a cada chamada, se o nivel ainda e "Observar e agir" (fail-closed). Serve a acoes
+    /// longas (digitar, segurar tecla) pararem quando o usuario revoga o nivel no meio delas.
+    fn act_level_check(&self) -> Box<dyn Fn() -> bool> {
+        let level_file = self.config.level_file.clone();
+        let initial = self.config.initial_level;
+        Box::new(move || match &level_file {
+            Some(path) => read_level_file_fail_closed(path) == SafetyLevel::ObserveAndAct,
+            None => initial == SafetyLevel::ObserveAndAct,
+        })
+    }
+
+    fn call_mouse_move(&mut self, args: &Value) -> Value {
+        let (Some(x), Some(y)) = (
+            args.get("x").and_then(Value::as_i64),
+            args.get("y").and_then(Value::as_i64),
+        ) else {
+            return tool_error("parametros obrigatorios 'x' e 'y' (inteiros)");
+        };
+        let (px, py) = match self.resolve_point(x, y) {
+            Ok(p) => p,
+            Err(e) => return tool_error(&e),
+        };
+        if let Err(e) = self.input.mouse_move(px, py) {
+            return tool_error(&e.to_string());
+        }
+        let done = json!({
+            "content": [{"type": "text", "text": format!("mouse movido para ({x}, {y})")}],
+            "isError": false
+        });
+        self.with_screenshot_after(done, args, 300)
+    }
+
+    /// Segura teclas apertadas por `ms` (padrao 500, ate 10 s): andar em jogo, mover personagem, rolar com seta.
+    fn call_key_hold(&mut self, args: &Value) -> Value {
+        let Some(list) = args.get("keys").and_then(Value::as_array).filter(|l| !l.is_empty() && l.len() <= 6) else {
+            return tool_error("parametro 'keys' deve ser uma lista de 1 a 6 teclas (ex.: [\"w\", \"shift\"])");
+        };
+        let mut keys = Vec::new();
+        for k in list {
+            let Some(name) = k.as_str() else {
+                return tool_error("cada item de 'keys' deve ser texto");
+            };
+            match parse_hold_key(name) {
+                Ok(h) => keys.push(h),
+                Err(e) => return tool_error(&e.to_string()),
+            }
+        }
+        let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(500).clamp(1, MAX_WAIT_MS);
+        let keep_going = self.act_level_check();
+        if let Err(e) = self.input.key_hold(&keys, ms, &*keep_going) {
+            return tool_error(&e.to_string());
+        }
+        if !keep_going() {
+            return tool_error("tecla solta antes do fim: nivel de Computer Use revogado");
+        }
+        let done = json!({
+            "content": [{"type": "text", "text": format!("segurou {} por {ms} ms", list.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("+"))}],
+            "isError": false
+        });
+        self.with_screenshot_after(done, args, 200)
     }
 
     fn call_key_press(&mut self, args: &Value) -> Value {
@@ -1437,6 +1611,7 @@ fn tool_definitions() -> Vec<Value> {
                     "default": "left"
                 },
                 "double": {"type": "boolean", "default": false, "description": "duplo clique (so botao esquerdo)"},
+                "hold_ms": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "default": 0, "description": "segura o botao apertado por este tempo antes de soltar (clicar e segurar)"},
                 "screenshot_after": after_props()["screenshot_after"],
                 "settle_ms": after_props()["settle_ms"]
             },
@@ -1471,6 +1646,36 @@ fn tool_definitions() -> Vec<Value> {
         }
     }));
 
+    tools.push(json!({
+        "name": "mouse_move",
+        "description": "Move o cursor ate o ponto sem clicar (menus e dicas que abrem ao passar o mouse), coordenadas da ultima screenshot. Exige o nivel 'Observar e agir'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "minimum": 0},
+                "y": {"type": "integer", "minimum": 0},
+                "screenshot_after": after_props()["screenshot_after"],
+                "settle_ms": after_props()["settle_ms"]
+            },
+            "required": ["x", "y"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "key_hold",
+        "description": "Segura teclas apertadas por 'ms' e solta: andar em jogos e sites (w a s d, setas), correr com shift, empurrar um personagem. Use no lugar de key_press quando o programa precisa da tecla apertada ao longo do tempo. Exige o nivel 'Observar e agir'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 6, "description": "teclas ao mesmo tempo, cada uma sozinha: w, up, space, shift"},
+                "ms": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_MS, "default": 500},
+                "screenshot_after": after_props()["screenshot_after"],
+                "settle_ms": after_props()["settle_ms"]
+            },
+            "required": ["keys"],
+            "additionalProperties": false
+        }
+    }));
     tools.push(json!({
         "name": "mouse_scroll",
         "description": "Gira a roda do mouse sobre o ponto (coordenadas da ultima screenshot). Exige o nivel 'Observar e agir'.",
@@ -1616,9 +1821,24 @@ mod tests {
         clicks: Vec<(i32, i32, MouseButton)>,
         typed: Vec<String>,
         keys: Vec<KeyCombo>,
+        held: Vec<(Vec<HoldKey>, u64)>,
+        moves: Vec<(i32, i32)>,
+        holds: Vec<(i32, i32, u64)>,
     }
 
     impl InputDriver for FakeInput {
+        fn mouse_move(&mut self, x: i32, y: i32) -> Result<(), ScreenError> {
+            self.moves.push((x, y));
+            Ok(())
+        }
+        fn mouse_hold(&mut self, x: i32, y: i32, _b: MouseButton, ms: u64) -> Result<(), ScreenError> {
+            self.holds.push((x, y, ms));
+            Ok(())
+        }
+        fn key_hold(&mut self, keys: &[HoldKey], ms: u64, _k: &dyn Fn() -> bool) -> Result<(), ScreenError> {
+            self.held.push((keys.to_vec(), ms));
+            Ok(())
+        }
         fn mouse_click(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), ScreenError> {
             self.clicks.push((x, y, button));
             Ok(())
@@ -1760,7 +1980,7 @@ mod tests {
         let r_off = off
             .handle_frame(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(r_off["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(r_off["result"]["tools"].as_array().unwrap().len(), 14);
 
         let mut obs = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
         let r_obs = obs
@@ -1779,6 +1999,8 @@ mod tests {
                 "mouse_click",
                 "type_text",
                 "key_press",
+                "mouse_move",
+                "key_hold",
                 "mouse_scroll",
                 "mouse_drag",
                 "test_start",
@@ -1794,7 +2016,7 @@ mod tests {
         let r_act = act
             .handle_frame(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(r_act["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(r_act["result"]["tools"].as_array().unwrap().len(), 14);
     }
 
     #[test]
@@ -1947,7 +2169,7 @@ mod tests {
         let r3 = srv
             .handle_frame(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 14);
         let r4 = srv
             .handle_frame(json!({
                 "jsonrpc": "2.0",
@@ -2169,6 +2391,51 @@ mod tests {
         assert_eq!(parse_display_env("LD_PRELOAD=/x.so"), None);
         assert_eq!(parse_display_env("DISPLAY="), None);
         assert_eq!(parse_display_env("DISPLAY"), None);
+    }
+
+    #[test]
+    fn hold_key_parsing_takes_one_key_at_a_time() {
+        assert_eq!(parse_hold_key("W").unwrap(), HoldKey::Key(KeyToken::Char('w')));
+        assert_eq!(parse_hold_key("up").unwrap(), HoldKey::Key(KeyToken::Up));
+        assert_eq!(parse_hold_key("Shift").unwrap(), HoldKey::Modifier(ModifierKey::Shift));
+        assert!(parse_hold_key("ctrl+w").is_err());
+        assert!(parse_hold_key("").is_err());
+    }
+
+    #[test]
+    fn key_hold_mouse_move_and_click_hold_reach_the_driver_and_need_act() {
+        let mut act = make_server(SafetyLevel::ObserveAndAct, None, 800, 600);
+        let r = call(&mut act, "key_hold", json!({"keys": ["w", "shift"], "ms": 700, "screenshot_after": false}));
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(act.input.held.len(), 1);
+        assert_eq!(act.input.held[0].1, 700);
+        assert_eq!(act.input.held[0].0.len(), 2);
+        // Sem teclas, teclas demais e tecla invalida sao recusadas antes de apertar qualquer coisa.
+        for bad in [json!({}), json!({"keys": []}), json!({"keys": ["a","b","c","d","e","f","g"]}), json!({"keys": ["ctrl+w"]})] {
+            assert_eq!(call(&mut act, "key_hold", bad)["result"]["isError"], true);
+        }
+        assert_eq!(act.input.held.len(), 1);
+        // Tempo acima do teto e limitado, nao aceito como esta.
+        call(&mut act, "key_hold", json!({"keys": ["up"], "ms": 999_999, "screenshot_after": false}));
+        assert_eq!(act.input.held[1].1, MAX_WAIT_MS);
+
+        call(&mut act, "take_screenshot", json!({}));
+        let r = call(&mut act, "mouse_move", json!({"x": 10, "y": 20, "screenshot_after": false}));
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(act.input.moves.len(), 1);
+        let r = call(&mut act, "mouse_click", json!({"x": 10, "y": 20, "hold_ms": 800, "screenshot_after": false}));
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(act.input.holds[0].2, 800);
+        // Duplo clique segurado nao existe.
+        let r = call(&mut act, "mouse_click", json!({"x": 1, "y": 1, "double": true, "hold_ms": 100}));
+        assert_eq!(r["result"]["isError"], true);
+
+        let mut obs = make_server(SafetyLevel::ObserveOnly, None, 800, 600);
+        call(&mut obs, "take_screenshot", json!({}));
+        for (tool, args) in [("key_hold", json!({"keys": ["w"]})), ("mouse_move", json!({"x": 1, "y": 1}))] {
+            assert_eq!(call(&mut obs, tool, args)["result"]["isError"], true);
+        }
+        assert!(obs.input.held.is_empty() && obs.input.moves.is_empty());
     }
 
     #[test]

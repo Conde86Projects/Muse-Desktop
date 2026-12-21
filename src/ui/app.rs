@@ -2965,6 +2965,8 @@ fn approval_title(tool_name: &str) -> String {
         Some("type_text") => "digitar um texto",
         Some("key_press") => "apertar uma tecla",
         Some("mouse_scroll") => "rolar a tela",
+        Some("mouse_move") => "mover o mouse",
+        Some("key_hold") => "segurar uma tecla",
         Some("mouse_drag") => "arrastar com o mouse",
         Some("zoom") => "ampliar uma parte da tela",
         Some("wait") => "esperar a tela assentar",
